@@ -8,6 +8,7 @@ Equivalent to the Node-RED 'POST Request handling' function node.
 from __future__ import annotations
 
 import asyncio
+from itertools import combinations
 from typing import Callable
 
 from zendure_proxy_anti_pingpong import (
@@ -45,6 +46,7 @@ from zendure_proxy_state import ProxyState
 
 _POWER_KEYS = {"acMode", "inputLimit", "outputLimit"}
 _RUNTIME_MODE_KEYS = {"equalMode", "alwaysDualMode", "dualModeDamper"}
+_FIXED_SETPOINT_SECONDS = 60
 
 
 async def execute_post(
@@ -92,6 +94,8 @@ async def execute_post(
             mode = _int(device_props["acMode"])
             if mode != state.ac_mode:
                 state.last_post_payload = None
+                state.round_setpoint_since_ts = None
+                state.fixed_setpoint_active = False
                 state.last_power_shortfall_limits.clear()
                 for dev in devs:
                     dev.power_shortfall_since_ts = None
@@ -175,12 +179,13 @@ async def execute_post(
 
     upper = cfg.single_mode_upper_pct / 100.0 * max_power
     lower = cfg.single_mode_lower_pct / 100.0 * max_power
-    force_all = (
-        cfg.equal_mode
-        or cfg.always_dual_mode
-        or state.equal_mode
-        or state.always_dual_mode
-    )
+    force_all = _force_all_devices(state, cfg)
+    if command_power > 0 and (command_power % 10 == 0 or command_power % 25 == 0):
+        if latest_power_cmd != state.latest_power_cmd or state.round_setpoint_since_ts is None:
+            state.round_setpoint_since_ts = now_ts
+    else:
+        state.round_setpoint_since_ts = None
+    capacity_only = _use_fixed_setpoint(state, cfg, now_ts)
     anti_activation_active = _anti_pingpong_activation_active(
         state, cfg, latest_power_cmd, invalid_direction, force_all, now_ts
     )
@@ -189,14 +194,22 @@ async def execute_post(
         and soc_boundary_lockstep_active(state, eligible)
     )
     soc_boundary_min_power = _soc_boundary_min_device_power(cfg)
-    selection_eligible = (
-        _soc_boundary_command_indices(
-            state, ac_mode, eligible, distribution_power, direction_caps,
+    selection_eligible = eligible
+    if capacity_only:
+        state.dualmode_damper_active = False
+        selection_eligible = [
+            idx for idx in eligible if _device_can_accept_direction_power(state, idx, ac_mode)
+        ]
+        if ac_mode == 1 and soc_boundary_active:
+            allowed = _low_soc_charge_priority_indices(
+                state, eligible, cfg.soc_boundary_low_power_change_diff
+            )
+            selection_eligible = [idx for idx in selection_eligible if idx in allowed]
+    if soc_boundary_active:
+        selection_eligible = _soc_boundary_command_indices(
+            state, ac_mode, selection_eligible, distribution_power, direction_caps,
             cfg.soc_boundary_low_power_change_diff,
         )
-        if soc_boundary_active
-        else eligible
-    )
     soc_boundary_reduced_active_count = (
         soc_boundary_active
         and distribution_power > 0
@@ -209,6 +222,7 @@ async def execute_post(
 
     if (
         not invalid_direction
+        and not capacity_only
         and not soc_boundary_active
         and not anti_activation_active
         and (cfg.damper_enable or state.dualmode_damper_enabled)
@@ -230,7 +244,24 @@ async def execute_post(
 
     # ── How many devices active? ──────────────────────────────────────────────
     previous_active_count = state.device_active_count
-    if not invalid_direction:
+    prev_active_device = state.single_mode_active_device
+    prev_active_idx = list(state.devices_active_idx)
+    if capacity_only:
+        active = _select_devices_by_capacity(
+            state, ac_mode, selection_eligible, direction_caps, distribution_power,
+            cfg.soc_boundary_low_power_change_diff if soc_boundary_active else cfg.device_change_diff,
+        )
+        state.devices_active_idx_previous = prev_active_idx
+        state.devices_active_idx = active
+        state.device_active_count = len(active)
+        if len(active) == 1:
+            state.single_mode_active_device = active[0]
+        if not state.fixed_setpoint_active:
+            logger(
+                f"Fixed setpoint confirmed after {_FIXED_SETPOINT_SECONDS}s: "
+                f"{latest_power_cmd} W on {len(active)} device(s) before shortfall compensation"
+            )
+    elif not invalid_direction:
         state.device_active_count = calc_active_count(
             state, ac_mode, distribution_power, upper, lower, force_all,
             cfg.device_change_diff,
@@ -241,10 +272,6 @@ async def execute_post(
             soc_boundary_active=soc_boundary_active,
         )
 
-    # ── Which specific devices are active? ────────────────────────────────────
-    prev_active_device = state.single_mode_active_device
-    prev_active_idx = list(state.devices_active_idx)
-    if not invalid_direction:
         _select_active_devices(
             state, ac_mode, cfg,
             previous_active_count=previous_active_count,
@@ -255,10 +282,12 @@ async def execute_post(
                 else None
             ),
         )
+    state.fixed_setpoint_active = capacity_only
 
     if (
         state.device_active_count > 1
         and previous_active_count == 1
+        and not capacity_only
         and not force_all
         and not soc_boundary_active
         and prev_active_device in eligible_set
@@ -275,6 +304,7 @@ async def execute_post(
     if (
         state.device_active_count == 1
         and state.single_mode_active_device != prev_active_device
+        and not capacity_only
         and not force_all
         and not soc_boundary_active
         and not soc_boundary_reduced_active_count
@@ -301,14 +331,16 @@ async def execute_post(
     if invalid_direction:
         per_device = [0] * n
     else:
-        if soc_boundary_active or force_all:
+        if capacity_only or soc_boundary_active or force_all:
             _clear_transition_timers(state)
         per_device = _calc_per_device_power(
             state, ac_mode, distribution_power, direction_caps, cfg,
             soc_boundary_active=soc_boundary_active,
+            capacity_only=capacity_only,
         )
         if (
-            not soc_boundary_active
+            not capacity_only
+            and not soc_boundary_active
             and not force_all
             and _transition_first_phase_fits_device_capacity(
                 state,
@@ -1216,6 +1248,53 @@ def _suppress_standby_post(dev, props: dict) -> bool:
     return power_zero or wake_only
 
 
+def _select_devices_by_capacity(
+    state: ProxyState,
+    ac_mode: int,
+    eligible: list[int],
+    caps: list[int],
+    watts: int,
+    soc_diff_threshold: int,
+) -> list[int]:
+    ranked = _rank_active_devices(state, ac_mode, eligible)
+    if ranked and not _low_soc_charge_tie_break(state, ac_mode, ranked):
+        levels = [state.devices[idx].electric_level for idx in ranked]
+        if max(levels) - min(levels) < soc_diff_threshold:
+            ranked.sort(key=lambda idx: idx not in state.devices_active_idx)
+
+    largest_first = sorted(ranked, key=lambda idx: caps[idx], reverse=True)
+    capacity = 0
+    for count, idx in enumerate(largest_first, start=1):
+        capacity += caps[idx]
+        if capacity >= watts:
+            # Keep the SoC order where possible, after minimising the number of devices.
+            return list(next(
+                group for group in combinations(ranked, count)
+                if sum(caps[idx] for idx in group) >= watts
+            ))
+    return ranked
+
+
+def _low_soc_charge_tie_break(state: ProxyState, ac_mode: int, indices: list[int]) -> bool:
+    return (
+        ac_mode == 1
+        and len(indices) > 1
+        and any(state.devices[idx].electric_level <= effective_min_soc_pct(state) for idx in indices)
+    )
+
+
+def _rank_active_devices(state: ProxyState, ac_mode: int, indices: list[int]) -> list[int]:
+    if _low_soc_charge_tie_break(state, ac_mode, indices):
+        return sorted(indices, key=lambda idx: (
+            state.devices[idx].electric_level,
+            _previous_same_direction_power(state.devices[idx], ac_mode),
+            idx,
+        ))
+    return sorted(
+        indices, key=lambda idx: state.devices[idx].electric_level, reverse=ac_mode == 2,
+    )
+
+
 def _select_active_devices(
     state: ProxyState,
     ac_mode: int,
@@ -1279,27 +1358,8 @@ def _select_active_devices(
 
     previous = [idx for idx in state.devices_active_idx if idx in selectable]
 
-    low_soc_charge_tie_break = (
-        ac_mode == 1
-        and len(selectable) > 1
-        and any(devs[i].electric_level <= min_soc_pct for i in selectable)
-    )
-    if low_soc_charge_tie_break:
-        ranked = sorted(
-            selectable,
-            key=lambda i: (
-                devs[i].electric_level,
-                _previous_same_direction_power(devs[i], ac_mode),
-                i,
-            ),
-        )
-    else:
-        # Rank by SoC: lowest first for charging, highest first for discharging
-        ranked = sorted(
-            selectable,
-            key=lambda i: devs[i].electric_level,
-            reverse=(ac_mode == 2),
-        )
+    low_soc_charge_tie_break = _low_soc_charge_tie_break(state, ac_mode, selectable)
+    ranked = _rank_active_devices(state, ac_mode, selectable)
 
     if active_count == 1:
         best = ranked[0]
@@ -1354,6 +1414,7 @@ def _calc_per_device_power(
     cfg: Config,
     *,
     soc_boundary_active: bool = False,
+    capacity_only: bool = False,
 ) -> list[int]:
     """Calculate per-device power (W) using nonlinear SoC balancing."""
     devs = state.devices
@@ -1381,11 +1442,22 @@ def _calc_per_device_power(
     ]
 
     if soc_boundary_active:
+        max_active_cap = max(active_caps, default=0)
+        command_capacities = active_caps if capacity_only else [
+            _device_command_capacity(state, ac_mode, idx, max_active_cap)
+            for idx in active_idx
+        ]
         power_active = _distribute_soc_boundary_power(
-            state, ac_mode, total_power, max(active_caps, default=0), cfg, active_idx,
+            state, ac_mode, total_power, cfg, active_idx, command_capacities,
         )
     elif cfg.equal_mode or state.equal_mode or all_zero:
         power_active = split_equal_power(total_power, active_caps)
+    elif capacity_only:
+        weights = [
+            headroom ** cfg.balancing_factor * cap
+            for headroom, cap in zip(active_avail, active_caps)
+        ]
+        power_active = _weighted_capped_int_distribution(total_power, weights, active_caps)
     else:
         power_active = distribute_power(
             total_power, active_avail, active_caps, cfg.balancing_factor
@@ -1405,17 +1477,13 @@ def _distribute_soc_boundary_power(
     state: ProxyState,
     ac_mode: int,
     total_power: int,
-    max_power: int,
     cfg: Config,
     active_idx: list[int],
+    command_capacities: list[int],
 ) -> list[int]:
     if not active_idx or total_power <= 0:
         return [0] * len(active_idx)
 
-    command_capacities = [
-        _device_command_capacity(state, ac_mode, idx, max_power)
-        for idx in active_idx
-    ]
     minimums = [
         min(_soc_boundary_min_device_power(cfg), capacity)
         for capacity in command_capacities
@@ -1455,14 +1523,28 @@ def _confirmed_power_shortfalls(state: ProxyState, ac_mode: int, timestamp: floa
     }
 
 
-def power_shortfall_repeat_payload(state: ProxyState, timestamp: float) -> dict | None:
+def _force_all_devices(state: ProxyState, cfg: Config) -> bool:
+    return cfg.equal_mode or cfg.always_dual_mode or state.equal_mode or state.always_dual_mode
+
+
+def _use_fixed_setpoint(state: ProxyState, cfg: Config, timestamp: float) -> bool:
+    since = state.round_setpoint_since_ts
+    return (
+        since is not None
+        and timestamp - since >= _FIXED_SETPOINT_SECONDS
+        and not _force_all_devices(state, cfg)
+    )
+
+
+def power_control_repeat_payload(state: ProxyState, cfg: Config, timestamp: float) -> dict | None:
     if state.last_post_payload is None or state.latest_power_cmd == 0:
         return None
     limits = _confirmed_power_shortfalls(state, state.ac_mode, timestamp)
     previous = state.last_power_shortfall_limits
-    if limits.keys() == previous.keys() and all(
+    same_shortfalls = limits.keys() == previous.keys() and all(
         abs(watts - previous[idx]) < POWER_SHORTFALL_MIN_WATTS for idx, watts in limits.items()
-    ):
+    )
+    if same_shortfalls and _use_fixed_setpoint(state, cfg, timestamp) == state.fixed_setpoint_active:
         return None
     props = state.last_post_payload.get("properties") or {}
     return {"properties": {key: value for key, value in props.items() if key in _POWER_KEYS}}

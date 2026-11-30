@@ -939,7 +939,7 @@ class AppDaemonAsyncBoundaryTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(proxy._state.last_upstream_get_ts, 0)
         self.assertEqual(proxy._state.last_get_response["properties"]["sn_1"], "SN1")
 
-    async def test_processor_compensates_after_60_seconds_without_new_write(self) -> None:
+    async def test_processor_adjusts_held_power_after_60_seconds_without_new_write(self) -> None:
         proxy = ZendureProxy.__new__(ZendureProxy)
         proxy._cfg = Config(
             device_ips=["ip1", "ip2", "ip3"],
@@ -1039,6 +1039,20 @@ class AppDaemonAsyncBoundaryTests(unittest.IsolatedAsyncioTestCase):
                     await asyncio.sleep(0)
                 self.assertGreaterEqual(sum(client.output for client in proxy._clients), 598)
                 self.assertLessEqual(sum(client.output for client in proxy._clients), 600)
+
+                await report(119)
+                self.assertFalse(proxy._state.fixed_setpoint_active)
+                self.assertGreater(sum(client.output > 0 for client in proxy._clients), 1)
+
+                processed.clear()
+                clock.tick = 120
+                await asyncio.wait_for(processed.wait(), timeout=1)
+                for _ in range(50):
+                    if [client.output for client in proxy._clients] == [600, 0, 0]:
+                        break
+                    await asyncio.sleep(0)
+                self.assertTrue(proxy._state.fixed_setpoint_active)
+                self.assertEqual([client.output for client in proxy._clients], [600, 0, 0])
             finally:
                 processor.cancel()
                 await processor

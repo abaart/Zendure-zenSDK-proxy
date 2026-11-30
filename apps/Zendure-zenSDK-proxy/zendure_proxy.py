@@ -45,7 +45,7 @@ from zendure_proxy_logging import ProxyFileLogger, render_log_dashboard
 from zendure_proxy_metrics import MetricsRegistry, render_metrics_dashboard
 from zendure_proxy_mqtt_discovery import mqtt_sensor_config, mqtt_sensor_topics
 from zendure_proxy_publication import SensorPublications
-from zendure_proxy_post_handler import execute_post, power_shortfall_repeat_payload
+from zendure_proxy_post_handler import execute_post, power_control_repeat_payload
 from zendure_proxy_power import POWER_REPORT_POLL_SECONDS, PROXY_VERSION, now
 from zendure_proxy_queue import RequestQueue
 from zendure_proxy_state import DeviceState, ProxyState
@@ -1307,12 +1307,12 @@ class ZendureProxy(hass.Hass):
           2. Execute one real GET → resolve all coalesced GET futures.
           3. Execute deduplicated POSTs → resolve each future; skipped ones
              get an immediate {"ack":"pong"}.
-          4. Re-run the last power POST when the measured shortfall changes
-             or when manual-mode SoC balancing is due.
+          4. Re-run the last power POST when a fixed setpoint is confirmed,
+             the measured shortfall changes, or manual-mode SoC balancing is due.
         """
         while True:
             try:
-                poll_for_shortfalls = False
+                poll_power_report = False
                 if (
                     self._state.device_count > 1
                     and self._state.latest_power_cmd
@@ -1324,7 +1324,7 @@ class ZendureProxy(hass.Hass):
                         )
                     except asyncio.TimeoutError:
                         gets, posts = [], []
-                        poll_for_shortfalls = True
+                        poll_power_report = True
                 else:
                     gets, posts = await self._queue.drain()
                 await self._record_incoming_depths()
@@ -1352,7 +1352,7 @@ class ZendureProxy(hass.Hass):
 
                 get_response: Optional[dict] = None
 
-                if gets or poll_for_shortfalls:
+                if gets or poll_power_report:
                     gets = [fut for fut in gets if not fut.done()]
                     try:
                         self._state.get_refresh_in_progress = True
@@ -1413,7 +1413,7 @@ class ZendureProxy(hass.Hass):
                             latest_fut.set_result({"ack": "pong"})
 
                 if get_response is not None and not posts and not (await self._queue.depths())[1]:
-                    repeat_payload = power_shortfall_repeat_payload(self._state, now())
+                    repeat_payload = power_control_repeat_payload(self._state, self._cfg, now())
                     if repeat_payload is None and gets and should_repeat_last_power(self._state, self._cfg):
                         repeat_payload = self._state.last_post_payload
                     if repeat_payload is None:

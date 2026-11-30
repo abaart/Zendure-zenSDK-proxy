@@ -428,6 +428,15 @@ or `inverseMaxPower` and the YAML override. A device with a lower safe limit can
 therefore receive less power than a stronger device. Power distribution uses the
 effective limit per device and the SoC headroom per device.
 
+The proxy classifies a positive charge or discharge command divisible by 10 W
+or 25 W as a fixed setpoint after 60 seconds at the same wattage and direction.
+During that wait, the normal NOM thresholds and transitions apply. A change
+in wattage or direction starts a new wait for the next round command.
+Once confirmed, the proxy uses the smallest group of eligible Zendures that
+can meet the request at their effective limits. For example, 600 W goes to
+one device that can supply 600 W. Explicit `equalMode` and `alwaysDualMode`
+settings take precedence over this heuristic.
+
 When a Zendure supplies at least 25 W less AC power than the proxy commanded
 for 60 seconds of fresh reports, the proxy raises the charge or discharge
 commands of other Zendures to cover the measured deficit. The proxy uses spare

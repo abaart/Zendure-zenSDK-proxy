@@ -143,6 +143,8 @@ class ProxyState:
     latest_power_message_ts: float = 0.0
     latest_power_repeat_ts: float = 0.0
     last_post_payload: Optional[dict] = None   # for manual-mode repeat
+    round_setpoint_since_ts: float | None = None
+    fixed_setpoint_active: bool = False
     last_power_shortfall_limits: dict[int, int] = field(default_factory=dict)
     standby_last_sent_by_sn: dict[str, float] = field(default_factory=dict)
 

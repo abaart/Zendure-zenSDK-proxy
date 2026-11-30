@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from unittest.mock import patch
 
 from zendure_proxy_config import Config
 from zendure_proxy_health import record_get_results
@@ -14,6 +15,76 @@ from zendure_proxy_power import (
 from zendure_proxy_state import DeviceState, ProxyState
 
 from conftest import FakeDeviceClient
+
+
+def test_round_setpoints_use_only_the_devices_needed_to_fit() -> None:
+    cfg = Config(
+        device_ips=["ip1", "ip2", "ip3"],
+        single_mode_upper_pct=85,
+        single_mode_lower_pct=45,
+        damper_enable=True,
+    )
+    commands = [(600, 1), (625, 1), (800, 1), (810, 2), (1600, 2), (1610, 3), (600, 1)]
+    started = now()
+    for mode, key in [(1, "inputLimit"), (2, "outputLimit")]:
+        state = ProxyState(
+            device_count=3,
+            devices=[DeviceState(electric_level=50, smart_mode=1) for _ in range(3)],
+            device_active_count=3,
+            devices_active_idx=[0, 1, 2],
+        )
+        clients = [FakeDeviceClient() for _ in state.devices]
+        with patch("zendure_proxy_post_handler.now") as clock:
+            for idx, (watts, expected_count) in enumerate(commands):
+                payload = {"properties": {"acMode": mode, key: watts}}
+                start = started + idx * 61
+                for elapsed in (0, 59, 60):
+                    clock.return_value = start + elapsed
+                    asyncio.run(execute_post(
+                        payload, clients, state, cfg, lambda *args, **kwargs: None,
+                    ))
+                    assert state.fixed_setpoint_active == (elapsed == 60)
+                setpoints = [client.post_payloads[-1]["properties"][key] for client in clients]
+                assert state.device_active_count == expected_count
+                assert sum(power > 0 for power in setpoints) == expected_count
+                assert sum(setpoints) == watts
+                assert max(setpoints) <= 800
+                assert state.single_to_dual_transition_start_ts == 0
+                assert not state.dualmode_damper_active
+
+
+def test_round_setpoint_picks_a_single_device_with_enough_capacity() -> None:
+    state = ProxyState(
+        device_count=3,
+        devices=[
+            DeviceState(electric_level=40, configured_charge_max_watts=400),
+            DeviceState(electric_level=50, configured_charge_max_watts=800),
+            DeviceState(electric_level=60, configured_charge_max_watts=700),
+        ],
+    )
+    clients = [FakeDeviceClient() for _ in state.devices]
+    cfg = Config(device_ips=["ip1", "ip2", "ip3"])
+    start = now()
+    with patch("zendure_proxy_post_handler.now") as clock:
+        for elapsed, mode, key, watts, fixed in [
+            (0, 1, "inputLimit", 600, False),
+            (59, 1, "inputLimit", 600, False),
+            (60, 1, "inputLimit", 600, True),
+            (65, 1, "inputLimit", 601, False),
+            (66, 1, "inputLimit", 600, False),
+            (125, 2, "outputLimit", 600, False),
+            (185, 2, "outputLimit", 600, True),
+        ]:
+            clock.return_value = start + elapsed
+            asyncio.run(execute_post(
+                {"properties": {"acMode": mode, key: watts}},
+                clients, state, cfg, lambda *args, **kwargs: None,
+            ))
+            assert state.fixed_setpoint_active is fixed
+            if elapsed == 60:
+                assert [
+                    client.post_payloads[-1]["properties"]["inputLimit"] for client in clients
+                ] == [0, 600, 0]
 
 
 def _measured_response(
