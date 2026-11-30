@@ -939,6 +939,110 @@ class AppDaemonAsyncBoundaryTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(proxy._state.last_upstream_get_ts, 0)
         self.assertEqual(proxy._state.last_get_response["properties"]["sn_1"], "SN1")
 
+    async def test_processor_compensates_after_60_seconds_without_new_write(self) -> None:
+        proxy = ZendureProxy.__new__(ZendureProxy)
+        proxy._cfg = Config(
+            device_ips=["ip1", "ip2", "ip3"],
+            manual_mode_repeat=False,
+            standby_discharging=False,
+        )
+        proxy._state = ProxyState(
+            device_count=3,
+            devices=[
+                DeviceState(electric_level=soc, configured_discharge_max_watts=cap)
+                for soc, cap in [(70, 800), (60, 300), (50, 200)]
+            ],
+        )
+        clock = _FakeClock(base=now(), step=1)
+
+        class OutputClient(_FakeClient):
+            def __init__(self, idx, cap):
+                super().__init__()
+                self.idx = idx
+                self.cap = cap
+                self.output = 0
+
+            async def post(self, payload):
+                self.output = payload["properties"].get("outputLimit", self.output)
+                return await super().post(payload)
+
+            async def get(self):
+                response = _device(
+                    self.idx, f"SN{self.idx}", ac_mode=2,
+                    output_limit=self.output,
+                    output_home_power=min(self.cap, self.output),
+                    output_pack_power=self.output,
+                    grid_input_power=0,
+                )
+                response["properties"].update(
+                    electricLevel=70 - 10 * self.idx, socLimit=0
+                )
+                return response
+
+        proxy._clients = [OutputClient(0, 150), OutputClient(1, 800), OutputClient(2, 800)]
+        proxy._queue = __import__("zendure_proxy_queue").RequestQueue()
+        proxy._metrics = _FakeMetrics()
+        proxy._proxy_log = lambda *args, **kwargs: None
+        proxy._record_incoming_depths = _noop_record_depths
+        proxy._standby_check = _noop_record_depths
+        proxy._mark_passive_zero_timestamps = lambda: None
+        processed = asyncio.Event()
+
+        async def publish(_response):
+            processed.set()
+
+        proxy._publish_report_sensors = publish
+
+        async def write(watts):
+            future = await proxy._queue.enqueue_post(
+                {"properties": {"acMode": 2, "outputLimit": watts}}
+            )
+            await asyncio.wait_for(future, timeout=1)
+
+        async def report(tick):
+            clock.tick = tick
+            future = await proxy._queue.enqueue_get()
+            await asyncio.wait_for(future, timeout=1)
+
+        with (
+            patch("zendure_proxy.now", clock.now),
+            patch("zendure_proxy.POWER_REPORT_POLL_SECONDS", 0.05, create=True),
+            patch("zendure_proxy_get_handler.now", clock.now),
+            patch("zendure_proxy_post_handler.now", clock.now),
+        ):
+            processor = asyncio.create_task(proxy._processor())
+            try:
+                await write(600)
+                for tick in (1, 11, 21, 31):
+                    await report(tick)
+                await write(620)
+                for tick in (41, 51, 60):
+                    await report(tick)
+                self.assertEqual([client.output for client in proxy._clients], [620, 0, 0])
+
+                await write(600)
+                processed.clear()
+                clock.tick = 61
+                # Exercise the idle poll. A manual-mode setpoint needs no new HA request.
+                await asyncio.wait_for(processed.wait(), timeout=1)
+                for _ in range(50):
+                    if [client.output for client in proxy._clients] == [600, 300, 150]:
+                        break
+                    await asyncio.sleep(0)
+                self.assertEqual([client.output for client in proxy._clients], [600, 300, 150])
+
+                proxy._clients[0].cap = 800
+                await report(62)
+                for _ in range(50):
+                    if sum(client.output for client in proxy._clients) <= 600:
+                        break
+                    await asyncio.sleep(0)
+                self.assertGreaterEqual(sum(client.output for client in proxy._clients), 598)
+                self.assertLessEqual(sum(client.output for client in proxy._clients), 600)
+            finally:
+                processor.cancel()
+                await processor
+
 
 class DeviceClientPostFailureTests(unittest.IsolatedAsyncioTestCase):
     async def test_post_http_error_codes_return_failure_marker(self) -> None:

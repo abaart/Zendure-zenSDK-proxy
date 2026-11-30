@@ -37,9 +37,12 @@ async def execute_get(
     If any device fails to respond the last cached response is returned so HA
     never receives an error.
     """
+    get_started_ts = now()
     results: list[Optional[dict]] = await asyncio.gather(*[c.get() for c in clients])
     response_ts = now()
-    record_get_results(state, cfg, results, current_ts=response_ts)
+    record_get_results(
+        state, cfg, results, current_ts=response_ts, get_started_ts=get_started_ts
+    )
     _record_relay_measurements(results, metrics)
 
     for i, result in enumerate(results):

@@ -14,6 +14,11 @@ if TYPE_CHECKING:
     from zendure_proxy_state import ProxyState
 
 PROXY_VERSION = "v0.1.31"
+POWER_SHORTFALL_SECONDS = 60
+# Match the Node-RED compensation deadband and ignore small AC metering discrepancies.
+POWER_SHORTFALL_MIN_WATTS = 25
+POWER_REPORT_POLL_SECONDS = 10
+POWER_REPORT_MAX_GAP_SECONDS = 2 * POWER_REPORT_POLL_SECONDS
 SOC_LOCKSTEP_LOW_THRESHOLD = 10.0
 SOC_LOCKSTEP_HIGH_THRESHOLD = 90.0
 
@@ -213,7 +218,6 @@ def calc_active_count(
     eligible_indices: list[int] | None = None,
     soc_boundary_min_device_power_watts: int = 100,
     soc_boundary_active: bool = False,
-    soc_boundary_measured_capacities: list[int] | None = None,
 ) -> int:
     """
     Decide how many devices should be active based on power level and SoC state.
@@ -235,24 +239,6 @@ def calc_active_count(
         min_power = max(0, int(soc_boundary_min_device_power_watts))
         if total_power <= 0 or min_power <= 0:
             return n
-        if soc_boundary_measured_capacities:
-            ranked_positions = sorted(
-                range(n),
-                key=lambda pos: state.devices[indices[pos]].electric_level,
-                reverse=(ac_mode == 2),
-            )
-            ranked_capacities = [
-                soc_boundary_measured_capacities[pos]
-                for pos in ranked_positions
-            ]
-            target = max(1, total_power // min_power)
-            active_count = min(n, target)
-            while (
-                active_count < n
-                and sum(ranked_capacities[:active_count]) < total_power
-            ):
-                active_count += 1
-            return max(1, active_count)
         return max(1, min(n, total_power // min_power))
 
     if force_all:

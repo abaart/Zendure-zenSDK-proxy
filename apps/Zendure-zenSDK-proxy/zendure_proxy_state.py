@@ -24,6 +24,10 @@ class DeviceState:
     configured_discharge_max_watts: Optional[int] = None
     gridoff_mode: int = 2
     latest_power_cmd: int = 0      # Last power command (W) sent to this device
+    latest_power_cmd_change_ts: float = 0.0
+    power_shortfall_since_ts: float | None = None
+    power_shortfall_sample_ts: float = 0.0
+    power_shortfall_measured_watts: int = 0
     latest_power_cmd_zero_ts: float = 0.0
     latest_ac_mode_cmd: int = 0
     latest_ac_mode_change_ts: float = 0.0
@@ -139,6 +143,7 @@ class ProxyState:
     latest_power_message_ts: float = 0.0
     latest_power_repeat_ts: float = 0.0
     last_post_payload: Optional[dict] = None   # for manual-mode repeat
+    last_power_shortfall_limits: dict[int, int] = field(default_factory=dict)
     standby_last_sent_by_sn: dict[str, float] = field(default_factory=dict)
 
     # Cached last combined GET response (returned when a device is temporarily down)

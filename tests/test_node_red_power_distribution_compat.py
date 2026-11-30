@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 
 from zendure_proxy_config import Config
+from zendure_proxy_health import record_get_results
 from zendure_proxy_post_handler import execute_post
 from zendure_proxy_power import (
     apply_transition,
@@ -24,6 +25,8 @@ def _measured_response(
         "properties": {
             "packInputPower": pack_input_power,
             "outputPackPower": output_pack_power,
+            "gridInputPower": pack_input_power,
+            "outputHomePower": output_pack_power,
         },
     }
 
@@ -161,7 +164,7 @@ def test_three_device_high_soc_uses_high_device_when_other_devices_are_full() ->
     ]
 
 
-def test_three_device_high_soc_uses_measured_charge_shortfall_before_held_device() -> None:
+def test_three_device_high_soc_waits_before_compensating_charge_shortfall() -> None:
     previous_ts = now() - 20
     fresh_get_ts = now() - 10
     state = ProxyState(
@@ -196,15 +199,18 @@ def test_three_device_high_soc_uses_measured_charge_shortfall_before_held_device
         devices_active_idx=[0],
         max_power_in=800,
         latest_power_message_ts=previous_ts,
+        latest_power_cmd=850,
     )
     clients = [FakeDeviceClient(), FakeDeviceClient(), FakeDeviceClient()]
 
+    cfg = Config(device_ips=["ip1", "ip2", "ip3"], device_change_diff=5)
+    record_get_results(state, cfg, [dev.last_response for dev in state.devices], current_ts=fresh_get_ts)
     asyncio.run(
         execute_post(
             {"properties": {"acMode": 1, "inputLimit": 850}},
             clients,
             state,
-            Config(device_ips=["ip1", "ip2", "ip3"], device_change_diff=5),
+            cfg,
             lambda *args, **kwargs: None,
         )
     )
@@ -214,7 +220,7 @@ def test_three_device_high_soc_uses_measured_charge_shortfall_before_held_device
     assert [client.post_payloads[0]["properties"]["inputLimit"] for client in clients] == [
         0,
         425,
-        800,
+        425,
     ]
 
 
@@ -453,8 +459,8 @@ def test_three_device_low_soc_charge_spread_above_one_percent_uses_lowest_only()
 
 
 def test_three_device_high_soc_low_power_adds_device_after_measured_shortfall() -> None:
-    previous_ts = now() - 20
-    fresh_get_ts = now() - 10
+    previous_ts = now() - 65
+    fresh_get_ts = previous_ts + 1
     state = ProxyState(
         device_count=3,
         devices=[
@@ -474,15 +480,24 @@ def test_three_device_high_soc_low_power_adds_device_after_measured_shortfall() 
         single_mode_active_device=1,
         max_power_in=800,
         latest_power_message_ts=previous_ts,
+        latest_power_cmd=150,
     )
     clients = [FakeDeviceClient(), FakeDeviceClient(), FakeDeviceClient()]
 
+    cfg = Config(device_ips=["ip1", "ip2", "ip3"], device_change_diff=5)
+    reports = [
+        _measured_response(),
+        _measured_response(pack_input_power=50),
+        _measured_response(),
+    ]
+    for elapsed in range(0, 61, 10):
+        record_get_results(state, cfg, reports, current_ts=fresh_get_ts + elapsed)
     asyncio.run(
         execute_post(
             {"properties": {"acMode": 1, "inputLimit": 150}},
             clients,
             state,
-            Config(device_ips=["ip1", "ip2", "ip3"], device_change_diff=5),
+            cfg,
             lambda *args, **kwargs: None,
         )
     )

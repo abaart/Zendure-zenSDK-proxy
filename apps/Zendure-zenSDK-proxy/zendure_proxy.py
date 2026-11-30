@@ -45,8 +45,8 @@ from zendure_proxy_logging import ProxyFileLogger, render_log_dashboard
 from zendure_proxy_metrics import MetricsRegistry, render_metrics_dashboard
 from zendure_proxy_mqtt_discovery import mqtt_sensor_config, mqtt_sensor_topics
 from zendure_proxy_publication import SensorPublications
-from zendure_proxy_post_handler import execute_post
-from zendure_proxy_power import PROXY_VERSION, now
+from zendure_proxy_post_handler import execute_post, power_shortfall_repeat_payload
+from zendure_proxy_power import POWER_REPORT_POLL_SECONDS, PROXY_VERSION, now
 from zendure_proxy_queue import RequestQueue
 from zendure_proxy_state import DeviceState, ProxyState
 from zendure_proxy_standby import manage_standby
@@ -1303,16 +1303,30 @@ class ZendureProxy(hass.Hass):
         Main worker loop.
 
         Each iteration:
-          1. Wait for at least one queued request (via RequestQueue.drain).
+          1. Wait for a queued request, or poll devices during a held power command.
           2. Execute one real GET → resolve all coalesced GET futures.
           3. Execute deduplicated POSTs → resolve each future; skipped ones
              get an immediate {"ack":"pong"}.
-          4. Optionally re-run the last power POST (manual-mode repeat) so
-             that SoC balancing stays active without new HA commands.
+          4. Re-run the last power POST when the measured shortfall changes
+             or when manual-mode SoC balancing is due.
         """
         while True:
             try:
-                gets, posts = await self._queue.drain()
+                poll_for_shortfalls = False
+                if (
+                    self._state.device_count > 1
+                    and self._state.latest_power_cmd
+                    and self._state.last_post_payload is not None
+                ):
+                    try:
+                        gets, posts = await asyncio.wait_for(
+                            self._queue.drain(), timeout=POWER_REPORT_POLL_SECONDS
+                        )
+                    except asyncio.TimeoutError:
+                        gets, posts = [], []
+                        poll_for_shortfalls = True
+                else:
+                    gets, posts = await self._queue.drain()
                 await self._record_incoming_depths()
                 skipped_post_count = sum(len(skipped) for _, _, skipped in posts)
                 deduplicated_groups = sum(1 for _, _, skipped in posts if skipped)
@@ -1338,7 +1352,7 @@ class ZendureProxy(hass.Hass):
 
                 get_response: Optional[dict] = None
 
-                if gets:
+                if gets or poll_for_shortfalls:
                     gets = [fut for fut in gets if not fut.done()]
                     try:
                         self._state.get_refresh_in_progress = True
@@ -1398,22 +1412,20 @@ class ZendureProxy(hass.Hass):
                         if not latest_fut.done():
                             latest_fut.set_result({"ack": "pong"})
 
-                # Manual-mode repeat: re-apply the last power command after each
-                # GET cycle so SoC balancing continues without new HA POSTs.
-                if (
-                    gets
-                    and get_response is not None
-                    and not posts
-                    and should_repeat_last_power(self._state, self._cfg, current_ts=now())
-                ):
+                if get_response is not None and not posts and not (await self._queue.depths())[1]:
+                    repeat_payload = power_shortfall_repeat_payload(self._state, now())
+                    if repeat_payload is None and gets and should_repeat_last_power(self._state, self._cfg):
+                        repeat_payload = self._state.last_post_payload
+                    if repeat_payload is None:
+                        continue
                     try:
                         await execute_post(
-                            self._state.last_post_payload,
+                            repeat_payload,
                             self._clients, self._state, self._cfg, self._proxy_log,
                             is_repeat=True,
                         )
                     except Exception as exc:
-                        self._proxy_log(f"Manual-repeat failed: {exc}", level="WARNING")
+                        self._proxy_log(f"Power command repeat failed: {exc}", level="WARNING")
 
             except asyncio.CancelledError:
                 break

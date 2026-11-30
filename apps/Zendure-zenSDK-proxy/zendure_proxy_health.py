@@ -7,8 +7,12 @@ import time
 from typing import Any
 
 from zendure_proxy_config import Config
-from zendure_proxy_power import now
-from zendure_proxy_state import ProxyState
+from zendure_proxy_power import (
+    POWER_REPORT_MAX_GAP_SECONDS,
+    POWER_SHORTFALL_MIN_WATTS,
+    now,
+)
+from zendure_proxy_state import DeviceState, ProxyState
 
 
 DYNAMIC_SLOT_KEYS = (
@@ -102,11 +106,16 @@ def record_get_results(
     results: list[dict | None],
     *,
     current_ts: float | None = None,
+    get_started_ts: float | None = None,
 ) -> None:
     ts = now() if current_ts is None else current_ts
     refresh_device_health(state, cfg, current_ts=ts)
     for idx, dev in enumerate(state.devices):
         result = results[idx] if idx < len(results) else None
+        if state.latest_power_cmd * dev.latest_power_cmd > 0:
+            _record_power_shortfall(dev, result, ts if get_started_ts is None else get_started_ts)
+        else:
+            dev.power_shortfall_since_ts = None
         if result is None:
             dev.last_failed_get_ts = ts
             dev.last_get_error = "GET returned no response"
@@ -133,6 +142,33 @@ def record_get_results(
             dev.dead_since_ts = 0.0
         dev.latest_get_included = dev.excluded_since_ts <= 0
     refresh_device_health(state, cfg, current_ts=ts)
+
+
+def _record_power_shortfall(dev: DeviceState, result: dict | None, sample_ts: float) -> None:
+    if sample_ts < max(dev.latest_power_cmd_change_ts, dev.power_shortfall_sample_ts):
+        return
+    gap = sample_ts - dev.power_shortfall_sample_ts
+    dev.power_shortfall_sample_ts = sample_ts
+    command = dev.latest_power_cmd
+    props = (result or {}).get("properties") or {}
+    direction_key, opposite_key = (
+        ("gridInputPower", "outputHomePower") if command > 0
+        else ("outputHomePower", "gridInputPower")
+    )
+    try:
+        measured = max(0, int(float(props[direction_key])) - int(float(props.get(opposite_key, 0))))
+    except (KeyError, TypeError, ValueError, OverflowError):
+        dev.power_shortfall_since_ts = None
+        return
+    if abs(command) - measured < POWER_SHORTFALL_MIN_WATTS:
+        dev.power_shortfall_since_ts = None
+        return
+    if (
+        dev.power_shortfall_since_ts is None
+        or gap > POWER_REPORT_MAX_GAP_SECONDS
+    ):
+        dev.power_shortfall_since_ts = sample_ts
+    dev.power_shortfall_measured_watts = measured
 
 
 def record_post_results(

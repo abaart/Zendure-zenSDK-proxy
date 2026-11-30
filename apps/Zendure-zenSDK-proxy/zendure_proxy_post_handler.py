@@ -28,6 +28,9 @@ from zendure_proxy_health import (
     record_post_results,
 )
 from zendure_proxy_power import (
+    POWER_REPORT_MAX_GAP_SECONDS,
+    POWER_SHORTFALL_MIN_WATTS,
+    POWER_SHORTFALL_SECONDS,
     SOC_LOCKSTEP_HIGH_THRESHOLD,
     apply_transition,
     calc_active_count,
@@ -86,7 +89,13 @@ async def execute_post(
             return runtime_payload if runtime_payload["properties"] else {"ack": "pong"}
 
         if power_keys_present == {"acMode"}:
-            state.ac_mode = _int(device_props["acMode"])
+            mode = _int(device_props["acMode"])
+            if mode != state.ac_mode:
+                state.last_post_payload = None
+                state.last_power_shortfall_limits.clear()
+                for dev in devs:
+                    dev.power_shortfall_since_ts = None
+            state.ac_mode = mode
 
         outbound_props = dict(device_props)
         limit_overrides = _apply_aggregate_limit_props(outbound_props, state, devs, eligible)
@@ -132,10 +141,6 @@ async def execute_post(
         return responses if responses else {"ack": "pong"}
 
     # ── Power command ─────────────────────────────────────────────────────────
-    previous_power_cmd_ts = max(
-        state.latest_power_message_ts,
-        state.latest_power_repeat_ts,
-    )
     now_ts = now()
     if is_repeat:
         state.latest_power_repeat_ts = now_ts
@@ -183,15 +188,10 @@ async def execute_post(
         not invalid_direction
         and soc_boundary_lockstep_active(state, eligible)
     )
-    soc_boundary_shortfall_compensation = (
-        soc_boundary_active
-        and not _soc_boundary_low_soc_active(state, eligible)
-    )
     soc_boundary_min_power = _soc_boundary_min_device_power(cfg)
     selection_eligible = (
         _soc_boundary_command_indices(
-            state, ac_mode, eligible, distribution_power, max_power,
-            previous_power_cmd_ts,
+            state, ac_mode, eligible, distribution_power, direction_caps,
             cfg.soc_boundary_low_power_change_diff,
         )
         if soc_boundary_active
@@ -239,14 +239,6 @@ async def execute_post(
                 soc_boundary_min_power
             ),
             soc_boundary_active=soc_boundary_active,
-            soc_boundary_measured_capacities=(
-                _measured_power_capacities(
-                    state, ac_mode, selection_eligible, max_power,
-                    previous_power_cmd_ts,
-                )
-                if soc_boundary_shortfall_compensation
-                else None
-            ),
         )
 
     # ── Which specific devices are active? ────────────────────────────────────
@@ -314,10 +306,6 @@ async def execute_post(
         per_device = _calc_per_device_power(
             state, ac_mode, distribution_power, direction_caps, cfg,
             soc_boundary_active=soc_boundary_active,
-            previous_power_cmd_ts=previous_power_cmd_ts,
-            soc_boundary_shortfall_compensation=(
-                soc_boundary_shortfall_compensation
-            ),
         )
         if (
             not soc_boundary_active
@@ -389,6 +377,18 @@ async def execute_post(
                 for i in range(n)
             ]
             anti_abs_power = [abs(power) for power in anti_signed_power]
+
+    shortfall_limits = (
+        _confirmed_power_shortfalls(state, ac_mode, now_ts) if latest_power_cmd else {}
+    )
+    if shortfall_limits and anti_payloads is None:
+        added_watts = _compensate_power_shortfall(
+            state, cfg, ac_mode, eligible, direction_caps, distribution_power,
+            per_device, shortfall_limits,
+        )
+        if added_watts and shortfall_limits.keys() != state.last_power_shortfall_limits.keys():
+            logger(f"Power shortfall compensation: added {added_watts} W to other devices")
+    state.last_power_shortfall_limits = shortfall_limits
 
     desired_signed_power = _desired_signed_power_by_device(
         ac_mode, per_device, anti_payloads, anti_signed_power
@@ -520,25 +520,12 @@ def _soc_boundary_min_device_power(cfg: Config) -> int:
     )
 
 
-def _soc_boundary_low_soc_active(
-    state: ProxyState,
-    eligible: list[int],
-) -> bool:
-    min_soc_pct = effective_min_soc_pct(state)
-    return any(
-        0 <= idx < len(state.devices)
-        and state.devices[idx].electric_level <= min_soc_pct
-        for idx in eligible
-    )
-
-
 def _soc_boundary_command_indices(
     state: ProxyState,
     ac_mode: int,
     eligible: list[int],
     total_power: int,
-    max_power: int,
-    previous_power_cmd_ts: float,
+    direction_caps: list[int],
     low_soc_diff_threshold: int,
 ) -> list[int]:
     if len(eligible) <= 1 or total_power <= 0:
@@ -577,62 +564,14 @@ def _soc_boundary_command_indices(
         return list(eligible)
 
     command_idx = [idx for idx in eligible if idx not in hold_idx]
-    capacity = sum(
-        _measured_power_capacity(
-            state, ac_mode, idx, max_power, previous_power_cmd_ts
-        )
-        for idx in command_idx
-    )
+    capacity = sum(direction_caps[idx] for idx in command_idx)
     for idx in hold_idx:
-        if max_power <= 0:
-            break
         if total_power <= capacity:
             break
-        command_idx.append(idx)
-        capacity += _measured_power_capacity(
-            state, ac_mode, idx, max_power, previous_power_cmd_ts
-        )
+        if direction_caps[idx] > 0:
+            command_idx.append(idx)
+            capacity += direction_caps[idx]
     return command_idx
-
-
-def _measured_power_capacities(
-    state: ProxyState,
-    ac_mode: int,
-    indices: list[int],
-    fallback_max_power: int,
-    previous_power_cmd_ts: float,
-) -> list[int]:
-    return [
-        _measured_power_capacity(
-            state, ac_mode, idx, fallback_max_power, previous_power_cmd_ts
-        )
-        for idx in indices
-    ]
-
-
-def _measured_power_capacity(
-    state: ProxyState,
-    ac_mode: int,
-    idx: int,
-    fallback_max_power: int,
-    previous_power_cmd_ts: float,
-) -> int:
-    fallback = max(0, _int(fallback_max_power))
-    if idx < 0 or idx >= len(state.devices):
-        return 0
-    dev = state.devices[idx]
-    previous_command = _int(getattr(dev, "latest_power_cmd", 0))
-    if not _same_direction_power_command(previous_command, ac_mode):
-        return fallback
-    if previous_power_cmd_ts <= 0:
-        return fallback
-    if getattr(dev, "last_successful_get_ts", 0.0) <= previous_power_cmd_ts:
-        return fallback
-
-    measured = _measured_device_power(state, ac_mode, idx)
-    if measured < abs(previous_command):
-        return measured
-    return fallback
 
 
 def _device_command_capacity(
@@ -743,17 +682,6 @@ def _same_direction_power_command(power: int, ac_mode: int) -> bool:
     return (ac_mode == 1 and power > 0) or (ac_mode == 2 and power < 0)
 
 
-def _measured_device_power(state: ProxyState, ac_mode: int, idx: int) -> int:
-    if idx < 0 or idx >= len(state.devices):
-        return 0
-    props = (state.devices[idx].last_response or {}).get("properties", {})
-    if ac_mode == 1:
-        return max(0, _int(props.get("packInputPower", 0)))
-    if ac_mode == 2:
-        return max(0, _int(props.get("outputPackPower", 0)))
-    return 0
-
-
 def _power_ac_mode(props: dict, current_ac_mode: int) -> int:
     if "acMode" in props:
         return _int(props["acMode"])
@@ -762,6 +690,13 @@ def _power_ac_mode(props: dict, current_ac_mode: int) -> int:
 
 def _record_device_power_command(dev, signed_power: int, now_ts: float) -> None:
     previous_power = dev.latest_power_cmd
+    if signed_power != previous_power:
+        dev.latest_power_cmd_change_ts = now_ts
+        if (
+            signed_power * previous_power <= 0
+            or abs(signed_power) - dev.power_shortfall_measured_watts < POWER_SHORTFALL_MIN_WATTS
+        ):
+            dev.power_shortfall_since_ts = None
     dev.latest_power_cmd = signed_power
     if signed_power == 0:
         if previous_power != 0 or dev.latest_power_cmd_zero_ts <= 0:
@@ -1419,8 +1354,6 @@ def _calc_per_device_power(
     cfg: Config,
     *,
     soc_boundary_active: bool = False,
-    previous_power_cmd_ts: float = 0.0,
-    soc_boundary_shortfall_compensation: bool = True,
 ) -> list[int]:
     """Calculate per-device power (W) using nonlinear SoC balancing."""
     devs = state.devices
@@ -1450,8 +1383,6 @@ def _calc_per_device_power(
     if soc_boundary_active:
         power_active = _distribute_soc_boundary_power(
             state, ac_mode, total_power, max(active_caps, default=0), cfg, active_idx,
-            previous_power_cmd_ts,
-            soc_boundary_shortfall_compensation,
         )
     elif cfg.equal_mode or state.equal_mode or all_zero:
         power_active = split_equal_power(total_power, active_caps)
@@ -1477,8 +1408,6 @@ def _distribute_soc_boundary_power(
     max_power: int,
     cfg: Config,
     active_idx: list[int],
-    previous_power_cmd_ts: float,
-    shortfall_compensation: bool,
 ) -> list[int]:
     if not active_idx or total_power <= 0:
         return [0] * len(active_idx)
@@ -1499,12 +1428,7 @@ def _distribute_soc_boundary_power(
             remaining -= result[pos]
             if remaining <= 0:
                 break
-        if not shortfall_compensation:
-            return result
-        return _apply_measured_shortfall_compensation(
-            state, ac_mode, result, command_capacities, active_idx,
-            previous_power_cmd_ts,
-        )
+        return result
 
     base = list(minimums)
     remaining = total_power - sum(base)
@@ -1516,93 +1440,104 @@ def _distribute_soc_boundary_power(
     extra = _weighted_capped_int_distribution(
         remaining, weights, extra_capacities
     )
-    result = [base_power + extra_power for base_power, extra_power in zip(base, extra)]
-    if not shortfall_compensation:
-        return result
-    return _apply_measured_shortfall_compensation(
-        state, ac_mode, result, command_capacities, active_idx,
-        previous_power_cmd_ts,
-    )
+    return [base_power + extra_power for base_power, extra_power in zip(base, extra)]
 
 
-def _apply_measured_shortfall_compensation(
+def _confirmed_power_shortfalls(state: ProxyState, ac_mode: int, timestamp: float) -> dict[int, int]:
+    return {
+        idx: dev.power_shortfall_measured_watts
+        for idx, dev in enumerate(state.devices)
+        if dev.excluded_since_ts <= 0
+        and _same_direction_power_command(dev.latest_power_cmd, ac_mode)
+        and dev.power_shortfall_since_ts is not None
+        and dev.power_shortfall_sample_ts - dev.power_shortfall_since_ts >= POWER_SHORTFALL_SECONDS
+        and timestamp - dev.power_shortfall_sample_ts <= POWER_REPORT_MAX_GAP_SECONDS
+    }
+
+
+def power_shortfall_repeat_payload(state: ProxyState, timestamp: float) -> dict | None:
+    if state.last_post_payload is None or state.latest_power_cmd == 0:
+        return None
+    limits = _confirmed_power_shortfalls(state, state.ac_mode, timestamp)
+    previous = state.last_power_shortfall_limits
+    if limits.keys() == previous.keys() and all(
+        abs(watts - previous[idx]) < POWER_SHORTFALL_MIN_WATTS for idx, watts in limits.items()
+    ):
+        return None
+    props = state.last_post_payload.get("properties") or {}
+    return {"properties": {key: value for key, value in props.items() if key in _POWER_KEYS}}
+
+
+def _compensate_power_shortfall(
     state: ProxyState,
+    cfg: Config,
     ac_mode: int,
-    command_power: list[int],
-    command_capacities: list[int],
-    active_idx: list[int],
-    previous_power_cmd_ts: float,
-) -> list[int]:
-    result = list(command_power)
-    if not result:
-        return result
+    eligible: list[int],
+    direction_caps: list[int],
+    target: int,
+    per_device: list[int],
+    measured_limits: dict[int, int],
+) -> int:
+    missing = sum(max(0, per_device[idx] - watts) for idx, watts in measured_limits.items())
+    if not missing:
+        return 0
 
-    shortfall = 0
-    underdelivering: set[int] = set()
-    for pos, idx in enumerate(active_idx):
-        if pos >= len(result):
-            break
-        measured = _fresh_measured_under_delivery(
-            state, ac_mode, idx, previous_power_cmd_ts
-        )
-        if measured is None:
-            continue
-        missing = max(0, result[pos] - measured)
-        if missing <= 0:
-            continue
-        shortfall += missing
-        underdelivering.add(pos)
-
-    if shortfall <= 0:
-        return result
-
-    target_positions = [
-        pos for pos in range(len(result))
-        if pos not in underdelivering
-        and pos < len(command_capacities)
-        and result[pos] < command_capacities[pos]
+    allowed = (
+        _low_soc_charge_priority_indices(state, eligible, cfg.soc_boundary_low_power_change_diff)
+        if ac_mode == 1 else set(eligible)
+    )
+    recipients = [
+        idx for idx in eligible
+        if idx in allowed and idx not in measured_limits
+        and direction_caps[idx] > per_device[idx]
+        and _device_can_accept_direction_power(state, idx, ac_mode)
     ]
-    if not target_positions:
-        return result
-
-    weights = _soc_boundary_weights(state, ac_mode, active_idx)
-    target_weights = [
-        weights[pos]
-        for pos in target_positions
-    ]
-    target_capacities = [
-        max(0, command_capacities[pos] - result[pos])
-        for pos in target_positions
-    ]
+    remaining = max(0, target - sum(per_device) + missing)
+    available = remaining
+    active = [idx for idx in recipients if per_device[idx] > 0]
     additions = _weighted_capped_int_distribution(
-        shortfall, target_weights, target_capacities
+        remaining,
+        _soc_boundary_weights(state, ac_mode, active),
+        [direction_caps[idx] - per_device[idx] for idx in active],
     )
-    for pos, addition in zip(target_positions, additions):
-        result[pos] += addition
-    return result
+    for idx, addition in zip(active, additions):
+        per_device[idx] += addition
+        remaining -= addition
 
+    idle = sorted(
+        (idx for idx in recipients if per_device[idx] == 0),
+        key=lambda idx: (
+            not _same_direction_power_command(state.devices[idx].latest_power_cmd, ac_mode),
+            state.devices[idx].electric_level if ac_mode == 1 else -state.devices[idx].electric_level,
+        ),
+    )
+    for idx in idle:
+        if remaining <= 0:
+            break
+        power = min(remaining, direction_caps[idx])
+        per_device[idx] = power
+        remaining -= power
+        if idx not in state.devices_active_idx:
+            state.devices_active_idx.append(idx)
 
-def _fresh_measured_under_delivery(
-    state: ProxyState,
-    ac_mode: int,
-    idx: int,
-    previous_power_cmd_ts: float,
-) -> int | None:
-    if idx < 0 or idx >= len(state.devices):
-        return None
-    dev = state.devices[idx]
-    previous_command = _int(getattr(dev, "latest_power_cmd", 0))
-    if not _same_direction_power_command(previous_command, ac_mode):
-        return None
-    if previous_power_cmd_ts <= 0:
-        return None
-    if getattr(dev, "last_successful_get_ts", 0.0) <= previous_power_cmd_ts:
-        return None
+    # A previous recipient may still supply part of its command even if it is now limited.
+    for idx, measured in measured_limits.items():
+        if remaining <= 0:
+            break
+        if idx not in allowed or not _device_can_accept_direction_power(state, idx, ac_mode):
+            continue
+        cap = min(direction_caps[idx], abs(state.devices[idx].latest_power_cmd), target)
+        useful = min(measured, cap) - per_device[idx]
+        if useful <= 0:
+            continue
+        addition = min(remaining, useful)
+        per_device[idx] = cap if addition == useful else per_device[idx] + addition
+        remaining -= addition
+        if idx not in state.devices_active_idx:
+            state.devices_active_idx.append(idx)
 
-    measured = _measured_device_power(state, ac_mode, idx)
-    if measured < abs(previous_command):
-        return measured
-    return None
+    state.device_active_count = len(state.devices_active_idx)
+    return available - remaining
 
 
 def _soc_boundary_weights(

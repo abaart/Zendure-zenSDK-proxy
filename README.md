@@ -428,6 +428,13 @@ or `inverseMaxPower` and the YAML override. A device with a lower safe limit can
 therefore receive less power than a stronger device. Power distribution uses the
 effective limit per device and the SoC headroom per device.
 
+When a Zendure supplies at least 25 W less AC power than the proxy commanded
+for 60 seconds of fresh reports, the proxy raises the charge or discharge
+commands of other Zendures to cover the measured deficit. The proxy uses spare
+capacity on running units first and can wake an idle unit if needed. Per-device
+power limits, SoC protection and reserve mode still apply. The proxy removes
+the corresponding compensation when a fresh report shows recovery.
+
 The old numbered form still works through slot 10:
 
 ```yaml
