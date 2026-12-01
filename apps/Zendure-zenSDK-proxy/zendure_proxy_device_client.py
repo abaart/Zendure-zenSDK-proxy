@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from dataclasses import dataclass
+import math
 import time
 from typing import Callable, Optional
 
@@ -25,6 +26,68 @@ from zendure_proxy_health import post_failure_response
 
 # Match the metrics dashboard's five-minute diagnostic window.
 FAILURE_LOG_INTERVAL_SECONDS = 300
+
+
+# Fields used in proxy arithmetic, comparisons, or power-control state.
+_NUMERIC_REPORT_FIELDS = (
+    "electricLevel", "minSoc", "socSet", "socStatus", "socLimit",
+    "smartMode", "gridOffMode", "acMode", "chargeMaxLimit", "inverseMaxPower",
+    "hyperTmp", "rssi", "is_error", "pvStatus", "acStatus", "dcStatus",
+    "inputLimit", "outputLimit", "outputPackPower", "packInputPower",
+    "gridInputPower", "outputHomePower", "solarInputPower", "gridOffPower",
+    "BatVolt", "remainOutTime", "packNum", "gridReverse",
+)
+
+
+def _normalize_report_numbers(values: dict, fields: tuple[str, ...], path: str) -> dict:
+    normalized = values.copy()
+    for field in fields:
+        if field not in values:
+            continue
+        value = values[field]
+        if value is None and field in ("rssi", "gridOffMode", "maxTemp"):
+            normalized.pop(field)
+            continue
+        try:
+            number = float(value)
+        except (TypeError, ValueError, OverflowError):
+            number = math.nan
+        if not math.isfinite(number):
+            raise ValueError(f"HTTP 200 report {path}.{field} must be a finite number")
+        if isinstance(value, str):
+            normalized[field] = int(number) if number.is_integer() else number
+    return normalized
+
+
+def _normalize_device_report(result: object) -> dict:
+    if not isinstance(result, dict):
+        raise ValueError(f"HTTP 200 report must be an object, got {type(result).__name__}")
+    properties = result.get("properties")
+    if not isinstance(properties, dict):
+        raise ValueError("HTTP 200 report properties must be an object")
+    packs = result.get("packData", [])
+    if not isinstance(packs, list) or not all(isinstance(pack, dict) for pack in packs):
+        raise ValueError("HTTP 200 report packData must be an array of objects")
+
+    normalized = _normalize_report_numbers(properties, _NUMERIC_REPORT_FIELDS, "properties")
+    for field in ("pass", "batCalTime"):
+        value = normalized.get(field)
+        if (
+            (value is not None and not isinstance(value, (str, int, float)))
+            or (isinstance(value, float) and not math.isfinite(value))
+        ):
+            raise ValueError(f"HTTP 200 report properties.{field} must be a scalar")
+
+    report = {**result, "properties": normalized}
+    if "packData" in result:
+        report["packData"] = [
+            _normalize_report_numbers(pack, ("maxTemp",), f"packData[{idx}]")
+            for idx, pack in enumerate(packs)
+        ]
+    serial = result.get("sn")
+    if serial is not None and not isinstance(serial, (str, int)):
+        raise ValueError("HTTP 200 report sn must be a string or integer")
+    return report
 
 
 def build_device_url(ip: str, endpoint: str, local_proxy_url: str = "") -> str:
@@ -198,14 +261,7 @@ class DeviceClient:
                 build_device_url(self.ip, "properties/report", self._local_proxy_url)
             ) as resp:
                 if resp.status == 200:
-                    result = await resp.json(content_type=None)
-                    if not isinstance(result, dict):
-                        raise ValueError(f"HTTP 200 report must be an object, got {type(result).__name__}")
-                    if not isinstance(result.get("properties"), dict):
-                        raise ValueError("HTTP 200 report properties must be an object")
-                    packs = result.get("packData", [])
-                    if not isinstance(packs, list) or not all(isinstance(pack, dict) for pack in packs):
-                        raise ValueError("HTTP 200 report packData must be an array of objects")
+                    result = _normalize_device_report(await resp.json(content_type=None))
                     success = True
                     self._log_recovery("GET", start)
                     return result

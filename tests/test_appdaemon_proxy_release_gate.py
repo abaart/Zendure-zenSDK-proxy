@@ -1270,6 +1270,11 @@ class DeviceClientGetTests(unittest.IsolatedAsyncioTestCase):
             ({"properties": []}, "HTTP 200 report properties must be an object"),
             ({"properties": {}, "packData": None}, "HTTP 200 report packData must be an array of objects"),
             ({"properties": {}, "packData": [0]}, "HTTP 200 report packData must be an array of objects"),
+            ({"properties": {"electricLevel": None}}, "HTTP 200 report properties.electricLevel must be a finite number"),
+            ({"properties": {"outputHomePower": "Infinity"}}, "HTTP 200 report properties.outputHomePower must be a finite number"),
+            ({"properties": {"minSoc": "NaN"}}, "HTTP 200 report properties.minSoc must be a finite number"),
+            ({"properties": {"hyperTmp": []}}, "HTTP 200 report properties.hyperTmp must be a finite number"),
+            ({"properties": {"pass": {}}}, "HTTP 200 report properties.pass must be a scalar"),
         ]
         for payload, expected in cases:
             with self.subTest(payload=payload):
@@ -1298,6 +1303,70 @@ class DeviceClientGetTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIn(f"GET failed: ValueError {expected}", logs[0][0])
                 finally:
                     await client.close()
+
+    async def test_malformed_slot_preserves_its_cache_and_does_not_block_healthy_peer(self) -> None:
+        ips = ["192.168.99.15", "192.168.99.16"]
+        cfg = Config(device_ips=ips)
+        state = ProxyState(device_count=2, devices=[DeviceState(ip=ip) for ip in ips])
+        metrics = MetricsRegistry(2)
+        reports = [
+            {"properties": {"electricLevel": 58}, "sn": "SN1"},
+            {"properties": {"electricLevel": 73}, "sn": "SN2"},
+        ]
+        logger = lambda *args, **kwargs: None
+        clients = [
+            DeviceClient(ip, logger, metrics=metrics, device_idx=idx,
+                         idle_connection_close_seconds=0)
+            for idx, ip in enumerate(ips)
+        ]
+
+        def report_for(idx):
+            @contextlib.asynccontextmanager
+            async def report(_url):
+                async def read_json(**_kwargs):
+                    return reports[idx]
+
+                yield types.SimpleNamespace(status=200, json=read_json)
+
+            return report
+
+        try:
+            with contextlib.ExitStack() as stack:
+                for idx, client in enumerate(clients):
+                    stack.enter_context(patch.object(
+                        client._sessions["GET"], "get", report_for(idx), create=True,
+                    ))
+                first = await execute_get(clients, state, cfg, logger, metrics)
+                self.assertEqual(first["proxyHealth"]["reason"], "fresh")
+                previous_sample = state.devices[0].last_successful_get_ts
+                cached_report = state.devices[0].last_response
+                reports[0] = {"properties": {"electricLevel": None}, "sn": "BAD"}
+                reports[1] = {
+                    "properties": {
+                        "electricLevel": "76.5", "minSoc": "150",
+                        "rssi": None, "vendorExtension": {"mode": "auto"},
+                    },
+                    "sn": "SN2",
+                }
+                report = await execute_get(clients, state, cfg, logger, metrics)
+        finally:
+            await asyncio.gather(*(client.close() for client in clients))
+
+        self.assertEqual(report["proxyHealth"]["reason"], "upstream_partial")
+        self.assertEqual(report["proxyHealth"]["deviceReportStateBySlot"], {
+            "1": "cached", "2": "fresh",
+        })
+        self.assertEqual(report["properties"]["electricLevel_1"], "unavailable")
+        self.assertEqual(report["properties"]["electricLevel_2"], 76.5)
+        self.assertEqual(report["properties"]["minSoc"], 150)
+        self.assertEqual(report["properties"]["vendorExtension"], {"mode": "auto"})
+        self.assertNotIn("packData", state.devices[1].last_response)
+        self.assertIs(state.devices[0].last_response, cached_report)
+        self.assertEqual(state.devices[0].last_successful_get_ts, previous_sample)
+        self.assertEqual(state.devices[0].electric_level, 58)
+        self.assertEqual(state.devices[0].sn, "SN1")
+        self.assertEqual(metrics.snapshot()["devices"][0]["GET"]["errors"], 1)
+        self.assertEqual(metrics.snapshot()["devices"][1]["GET"]["errors"], 0)
 
     async def test_worker_skips_cancelled_request_and_drains_its_queue(self) -> None:
         client = DeviceClient(
