@@ -30,6 +30,7 @@ from zendure_proxy_health import (
 )
 from zendure_proxy_power import (
     POWER_REPORT_MAX_GAP_SECONDS,
+    POWER_REPORT_POLL_SECONDS,
     POWER_SHORTFALL_MIN_WATTS,
     POWER_SHORTFALL_SECONDS,
     SOC_LOCKSTEP_HIGH_THRESHOLD,
@@ -42,7 +43,7 @@ from zendure_proxy_power import (
     split_equal_power,
 )
 from zendure_proxy_standby import manage_standby
-from zendure_proxy_state import ProxyState
+from zendure_proxy_state import DeviceState, ProxyState
 
 _POWER_KEYS = {"acMode", "inputLimit", "outputLimit"}
 _RUNTIME_MODE_KEYS = {"equalMode", "alwaysDualMode", "dualModeDamper"}
@@ -96,6 +97,8 @@ async def execute_post(
                 state.last_post_payload = None
                 state.round_setpoint_since_ts = None
                 state.fixed_setpoint_active = False
+                state.fixed_setpoint_primary = None
+                state.fixed_setpoint_support_watts = 0
                 state.last_power_shortfall_limits.clear()
                 for dev in devs:
                     dev.power_shortfall_since_ts = None
@@ -186,6 +189,9 @@ async def execute_post(
     else:
         state.round_setpoint_since_ts = None
     capacity_only = _use_fixed_setpoint(state, cfg, now_ts)
+    if not capacity_only or latest_power_cmd != state.latest_power_cmd:
+        state.fixed_setpoint_primary = None
+        state.fixed_setpoint_support_watts = 0
     anti_activation_active = _anti_pingpong_activation_active(
         state, cfg, latest_power_cmd, invalid_direction, force_all, now_ts
     )
@@ -246,16 +252,25 @@ async def execute_post(
     previous_active_count = state.device_active_count
     prev_active_device = state.single_mode_active_device
     prev_active_idx = list(state.devices_active_idx)
+    fixed_primary = None
     if capacity_only:
         active = _select_devices_by_capacity(
             state, ac_mode, selection_eligible, direction_caps, distribution_power,
             cfg.soc_boundary_low_power_change_diff if soc_boundary_active else cfg.device_change_diff,
         )
+        previous_primary = state.fixed_setpoint_primary
+        if (
+            previous_primary in selection_eligible
+            and direction_caps[previous_primary] >= distribution_power
+            and _fixed_primary_recovered(state, distribution_power, now_ts)
+        ):
+            active = [previous_primary]
         state.devices_active_idx_previous = prev_active_idx
         state.devices_active_idx = active
         state.device_active_count = len(active)
         if len(active) == 1:
             state.single_mode_active_device = active[0]
+            fixed_primary = active[0]
         if not state.fixed_setpoint_active:
             logger(
                 f"Fixed setpoint confirmed after {_FIXED_SETPOINT_SECONDS}s: "
@@ -413,13 +428,28 @@ async def execute_post(
     shortfall_limits = (
         _confirmed_power_shortfalls(state, ac_mode, now_ts) if latest_power_cmd else {}
     )
-    if shortfall_limits and anti_payloads is None:
+    compensation_limits = shortfall_limits
+    support_watts = 0
+    if fixed_primary is not None and anti_payloads is None:
+        # Keep support through a SoC-driven primary change until the new primary is measured.
+        support_watts = _fixed_primary_support_watts(state, distribution_power, now_ts)
+        if support_watts:
+            compensation_limits = {
+                idx: watts for idx, watts in shortfall_limits.items()
+                if idx != fixed_primary and watts < support_watts
+            }
+            compensation_limits[fixed_primary] = max(0, distribution_power - support_watts)
+    if compensation_limits and anti_payloads is None:
         added_watts = _compensate_power_shortfall(
             state, cfg, ac_mode, eligible, direction_caps, distribution_power,
-            per_device, shortfall_limits,
+            per_device, compensation_limits,
         )
         if added_watts and shortfall_limits.keys() != state.last_power_shortfall_limits.keys():
             logger(f"Power shortfall compensation: added {added_watts} W to other devices")
+        if fixed_primary in compensation_limits and added_watts:
+            support_watts = distribution_power - compensation_limits[fixed_primary]
+    state.fixed_setpoint_primary = fixed_primary if support_watts else None
+    state.fixed_setpoint_support_watts = support_watts
     state.last_power_shortfall_limits = shortfall_limits
 
     desired_signed_power = _desired_signed_power_by_device(
@@ -724,6 +754,7 @@ def _record_device_power_command(dev, signed_power: int, now_ts: float) -> None:
     previous_power = dev.latest_power_cmd
     if signed_power != previous_power:
         dev.latest_power_cmd_change_ts = now_ts
+        dev.power_recovery_since_ts = None
         if (
             signed_power * previous_power <= 0
             or abs(signed_power) - dev.power_shortfall_measured_watts < POWER_SHORTFALL_MIN_WATTS
@@ -1523,6 +1554,39 @@ def _confirmed_power_shortfalls(state: ProxyState, ac_mode: int, timestamp: floa
     }
 
 
+def _fresh_power_report(dev: DeviceState, watts: int, timestamp: float) -> bool:
+    return (
+        abs(dev.latest_power_cmd) == watts
+        and dev.power_shortfall_sample_ts >= dev.latest_power_cmd_change_ts
+        and timestamp - dev.power_shortfall_sample_ts <= POWER_REPORT_MAX_GAP_SECONDS
+    )
+
+
+def _fixed_primary_recovered(state: ProxyState, watts: int, timestamp: float) -> bool:
+    if state.fixed_setpoint_primary is None:
+        return False
+    dev = state.devices[state.fixed_setpoint_primary]
+    return (
+        _fresh_power_report(dev, watts, timestamp)
+        and dev.power_recovery_since_ts is not None
+        and dev.power_shortfall_sample_ts - dev.power_recovery_since_ts >= POWER_REPORT_POLL_SECONDS
+    )
+
+
+def _fixed_primary_support_watts(state: ProxyState, watts: int, timestamp: float) -> int:
+    if state.fixed_setpoint_primary is None:
+        return 0
+    dev = state.devices[state.fixed_setpoint_primary]
+    if _fresh_power_report(dev, watts, timestamp):
+        if dev.power_shortfall_since_ts is not None:
+            return watts - dev.power_shortfall_measured_watts
+        if dev.power_recovery_since_ts is not None:
+            return 0 if _fixed_primary_recovered(state, watts, timestamp) else min(
+                state.fixed_setpoint_support_watts, POWER_SHORTFALL_MIN_WATTS
+            )
+    return state.fixed_setpoint_support_watts
+
+
 def _force_all_devices(state: ProxyState, cfg: Config) -> bool:
     return cfg.equal_mode or cfg.always_dual_mode or state.equal_mode or state.always_dual_mode
 
@@ -1544,7 +1608,21 @@ def power_control_repeat_payload(state: ProxyState, cfg: Config, timestamp: floa
     same_shortfalls = limits.keys() == previous.keys() and all(
         abs(watts - previous[idx]) < POWER_SHORTFALL_MIN_WATTS for idx, watts in limits.items()
     )
-    if same_shortfalls and _use_fixed_setpoint(state, cfg, timestamp) == state.fixed_setpoint_active:
+    fixed = _use_fixed_setpoint(state, cfg, timestamp)
+    primary = state.fixed_setpoint_primary
+    expected_support = _fixed_primary_support_watts(state, abs(state.latest_power_cmd), timestamp)
+    caps = _direction_caps(state, state.ac_mode) if primary is not None else []
+    support_changed = primary is not None and (
+        not expected_support
+        or abs(expected_support - state.fixed_setpoint_support_watts) >= POWER_SHORTFALL_MIN_WATTS
+        or any(
+            state.devices[idx].excluded_since_ts > 0
+            or not _device_can_accept_direction_power(state, idx, state.ac_mode)
+            or abs(state.devices[idx].latest_power_cmd) > caps[idx]
+            for idx in state.devices_active_idx
+        )
+    )
+    if same_shortfalls and fixed == state.fixed_setpoint_active and not support_changed:
         return None
     props = state.last_post_payload.get("properties") or {}
     return {"properties": {key: value for key, value in props.items() if key in _POWER_KEYS}}

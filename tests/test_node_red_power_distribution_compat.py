@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 from zendure_proxy_config import Config
 from zendure_proxy_health import record_get_results
-from zendure_proxy_post_handler import execute_post
+from zendure_proxy_post_handler import execute_post, power_control_repeat_payload
 from zendure_proxy_power import (
     apply_transition,
     effective_min_soc_pct,
@@ -100,6 +100,99 @@ def _measured_response(
             "outputHomePower": output_pack_power,
         },
     }
+
+
+def test_fixed_setpoint_keeps_support_through_soc_rotation_until_fresh_recovery() -> None:
+    state = ProxyState(
+        device_count=3,
+        devices=[DeviceState(electric_level=94, smart_mode=1) for _ in range(3)],
+    )
+    clients = [FakeDeviceClient() for _ in state.devices]
+    cfg = Config(device_ips=["ip1", "ip2", "ip3"])
+    payload = {"properties": {"acMode": 1, "inputLimit": 600}}
+    start = now()
+
+    def report(elapsed, watts):
+        record_get_results(
+            state, cfg,
+            [_measured_response(pack_input_power=power) if power is not None else {}
+             for power in watts],
+            current_ts=start + elapsed,
+        )
+
+    def command(elapsed, *, repeat=False):
+        with patch("zendure_proxy_post_handler.now", return_value=start + elapsed):
+            asyncio.run(execute_post(payload, clients, state, cfg, lambda *args: None,
+                                     is_repeat=repeat))
+        return [dev.latest_power_cmd for dev in state.devices]
+
+    command(0)
+    assert command(60) == [600, 0, 0]
+    for elapsed in range(61, 122, 10):
+        report(elapsed, [500, 0, 0])
+    assert command(121, repeat=True) == [600, 100, 0]
+
+    # SoC now favors the previously idle Zendure, but another one stays active as backup.
+    state.devices[0].electric_level = 95
+    state.devices[1].electric_level = 95
+    assert command(122) == [100, 0, 600]
+    assert command(132) == [100, 0, 600]
+    report(133, [100, 0, 520])
+    assert command(133, repeat=True) == [80, 0, 600]
+
+    # One good sample is insufficient, and an invalid report interrupts recovery.
+    report(143, [80, 0, 598])
+    assert command(143, repeat=True) == [25, 0, 600]
+    report(153, [25, 0, None])
+    assert power_control_repeat_payload(state, cfg, start + 153) is None
+    assert command(153) == [25, 0, 600]
+    report(163, [25, 0, 599])
+    assert power_control_repeat_payload(state, cfg, start + 163) is None
+    report(173, [25, 0, 599])
+    assert power_control_repeat_payload(state, cfg, start + 173) == payload
+    assert command(173, repeat=True) == [0, 0, 600]
+    assert state.fixed_setpoint_support_watts == 0
+
+
+def test_fixed_setpoint_support_uses_eligible_device_and_resets_on_direction_change() -> None:
+    start = now()
+    state = ProxyState(
+        device_count=3,
+        devices=[
+            DeviceState(electric_level=94, latest_power_cmd=600),
+            DeviceState(electric_level=95, latest_power_cmd=100, excluded_since_ts=start - 1),
+            DeviceState(electric_level=95, configured_charge_max_watts=85),
+        ],
+        devices_active_idx=[0, 1],
+        device_active_count=2,
+        latest_power_cmd=600,
+        ac_mode=1,
+        fixed_setpoint_active=True,
+        fixed_setpoint_primary=0,
+        fixed_setpoint_support_watts=100,
+        round_setpoint_since_ts=start - 120,
+    )
+    clients = [FakeDeviceClient() for _ in state.devices]
+    cfg = Config(device_ips=["ip1", "ip2", "ip3"])
+    payload = {"properties": {"acMode": 1, "inputLimit": 600}}
+    state.last_post_payload = payload
+
+    assert power_control_repeat_payload(state, cfg, start) == payload
+    with patch("zendure_proxy_post_handler.now", return_value=start):
+        asyncio.run(execute_post(payload, clients, state, cfg, lambda *args: None,
+                                 is_repeat=True))
+    assert clients[1].post_payloads == []
+    assert state.devices_active_idx == [0, 2]
+    assert state.devices[2].latest_power_cmd == 85
+
+    with patch("zendure_proxy_post_handler.now", return_value=start + 1):
+        asyncio.run(execute_post(
+            {"properties": {"acMode": 2, "outputLimit": 600}},
+            clients, state, cfg, lambda *args: None,
+        ))
+    assert not state.fixed_setpoint_active
+    assert state.fixed_setpoint_primary is None
+    assert state.fixed_setpoint_support_watts == 0
 
 
 def test_single_device_switch_transition_uses_node_red_windows() -> None:

@@ -28,6 +28,7 @@ class DeviceState:
     power_shortfall_since_ts: float | None = None
     power_shortfall_sample_ts: float = 0.0
     power_shortfall_measured_watts: int = 0
+    power_recovery_since_ts: float | None = None
     latest_power_cmd_zero_ts: float = 0.0
     latest_ac_mode_cmd: int = 0
     latest_ac_mode_change_ts: float = 0.0
@@ -145,6 +146,8 @@ class ProxyState:
     last_post_payload: Optional[dict] = None   # for manual-mode repeat
     round_setpoint_since_ts: float | None = None
     fixed_setpoint_active: bool = False
+    fixed_setpoint_primary: int | None = None
+    fixed_setpoint_support_watts: int = 0
     last_power_shortfall_limits: dict[int, int] = field(default_factory=dict)
     standby_last_sent_by_sn: dict[str, float] = field(default_factory=dict)
 

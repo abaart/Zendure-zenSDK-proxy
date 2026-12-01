@@ -116,6 +116,7 @@ def record_get_results(
             _record_power_shortfall(dev, result, ts if get_started_ts is None else get_started_ts)
         else:
             dev.power_shortfall_since_ts = None
+            dev.power_recovery_since_ts = None
         if result is None:
             dev.last_failed_get_ts = ts
             dev.last_get_error = "GET returned no response"
@@ -159,10 +160,14 @@ def _record_power_shortfall(dev: DeviceState, result: dict | None, sample_ts: fl
         measured = max(0, int(float(props[direction_key])) - int(float(props.get(opposite_key, 0))))
     except (KeyError, TypeError, ValueError, OverflowError):
         dev.power_shortfall_since_ts = None
+        dev.power_recovery_since_ts = None
         return
     if abs(command) - measured < POWER_SHORTFALL_MIN_WATTS:
         dev.power_shortfall_since_ts = None
+        if dev.power_recovery_since_ts is None or gap > POWER_REPORT_MAX_GAP_SECONDS:
+            dev.power_recovery_since_ts = sample_ts
         return
+    dev.power_recovery_since_ts = None
     if (
         dev.power_shortfall_since_ts is None
         or gap > POWER_REPORT_MAX_GAP_SECONDS
