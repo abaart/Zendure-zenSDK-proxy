@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from zendure_proxy_state import ProxyState
 
-PROXY_VERSION = "v0.1.33"
+PROXY_VERSION = "v0.1.34"
 POWER_SHORTFALL_SECONDS = 60
 # Match the Node-RED compensation deadband and ignore small AC metering discrepancies.
 POWER_SHORTFALL_MIN_WATTS = 25
