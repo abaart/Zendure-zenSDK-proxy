@@ -195,6 +195,125 @@ def test_fixed_setpoint_support_uses_eligible_device_and_resets_on_direction_cha
     assert state.fixed_setpoint_support_watts == 0
 
 
+def test_held_shortfall_rechecks_only_usable_helper_capacity() -> None:
+    start = now()
+    primary = DeviceState(
+        electric_level=49,
+        latest_power_cmd=500,
+        power_shortfall_since_ts=start - 60,
+        power_shortfall_sample_ts=start,
+        power_shortfall_measured_watts=400,
+    )
+    helper = DeviceState(electric_level=50, excluded_since_ts=start - 1)
+    state = ProxyState(
+        device_count=2, devices=[primary, helper], ac_mode=1,
+        latest_power_cmd=500, round_setpoint_since_ts=start - 60,
+    )
+    clients = [FakeDeviceClient(), FakeDeviceClient()]
+    cfg = Config(device_ips=["ip1", "ip2"])
+    payload = {"properties": {"acMode": 1, "inputLimit": 500}}
+    state.last_post_payload = payload
+
+    def command():
+        with patch("zendure_proxy_post_handler.now", return_value=start):
+            asyncio.run(execute_post(payload, clients, state, cfg, lambda *args: None,
+                                     is_repeat=True))
+        return [device.latest_power_cmd for device in state.devices]
+
+    assert command() == [500, 0]
+    assert power_control_repeat_payload(state, cfg, start) is None
+
+    helper.excluded_since_ts = 0
+    helper.soc_limit = 1
+    assert power_control_repeat_payload(state, cfg, start) is None
+
+    helper.soc_limit = 0
+    helper.configured_charge_max_watts = 4
+    assert power_control_repeat_payload(state, cfg, start) is None
+
+    helper.configured_charge_max_watts = 60
+    assert power_control_repeat_payload(state, cfg, start) == payload
+    assert command() == [500, 60]
+    assert power_control_repeat_payload(state, cfg, start) is None
+
+    helper.configured_charge_max_watts = 100
+    assert power_control_repeat_payload(state, cfg, start) == payload
+    assert command() == [500, 100]
+    helper.configured_charge_max_watts = 300
+    assert power_control_repeat_payload(state, cfg, start) is None
+
+    helper.soc_limit = 1
+    assert power_control_repeat_payload(state, cfg, start) == payload
+    assert command() == [500, 0]
+    assert power_control_repeat_payload(state, cfg, start) is None
+
+
+def test_shortfall_residual_below_five_watts_only_uses_running_helpers() -> None:
+    start = now()
+    for residual, running in [(1, False), (4, False), (4, True), (5, False)]:
+        primary = DeviceState(
+            electric_level=40,
+            latest_power_cmd=700,
+            power_shortfall_since_ts=start - 60,
+            power_shortfall_sample_ts=start,
+            power_shortfall_measured_watts=100 - residual,
+        )
+        state = ProxyState(
+            device_count=3,
+            devices=[
+                primary,
+                DeviceState(
+                    electric_level=50, configured_charge_max_watts=600,
+                    latest_power_cmd=600 if running else 0,
+                ),
+                DeviceState(
+                    electric_level=60, configured_charge_max_watts=residual,
+                    latest_power_cmd=residual if running else 0,
+                ),
+            ],
+            ac_mode=1, latest_power_cmd=700, round_setpoint_since_ts=start - 60,
+        )
+        clients = [FakeDeviceClient() for _ in state.devices]
+        cfg = Config(device_ips=["ip1", "ip2", "ip3"])
+        payload = {"properties": {"acMode": 1, "inputLimit": 700}}
+        state.last_post_payload = payload
+        with patch("zendure_proxy_post_handler.now", return_value=start):
+            asyncio.run(execute_post(payload, clients, state, cfg, lambda *args: None,
+                                     is_repeat=True))
+        assert [dev.latest_power_cmd for dev in state.devices] == [
+            700, 600, residual if running or residual >= 5 else 0,
+        ]
+        assert power_control_repeat_payload(state, cfg, start) is None
+
+
+def test_starting_power_near_capacity_does_not_wake_an_extra_device() -> None:
+    start = now()
+    for watts, cap, fixed in [(601, 600, False), (604, 600, False), (605, 600, False),
+                              (600, 596, True), (600, 595, True)]:
+        state = ProxyState(
+            device_count=2,
+            devices=[
+                DeviceState(electric_level=50, configured_charge_max_watts=cap, smart_mode=1),
+                DeviceState(electric_level=51, configured_charge_max_watts=cap, smart_mode=1),
+            ],
+            latest_power_cmd=watts if fixed else 0,
+            round_setpoint_since_ts=start - 60 if fixed else None,
+        )
+        clients = [FakeDeviceClient() for _ in state.devices]
+        cfg = Config(device_ips=["ip1", "ip2"])
+        with patch("zendure_proxy_post_handler.now", return_value=start):
+            asyncio.run(execute_post(
+                {"properties": {"acMode": 1, "inputLimit": watts}},
+                clients, state, cfg, lambda *args: None,
+            ))
+        assert state.fixed_setpoint_active is fixed
+        powers = [device.latest_power_cmd for device in state.devices]
+        if watts - cap < 5:
+            assert powers == [cap, 0]
+        else:
+            assert all(powers) and sum(powers) >= watts - 1
+
+
 def test_single_device_switch_transition_uses_node_red_windows() -> None:
     state = ProxyState(
         device_count=2,

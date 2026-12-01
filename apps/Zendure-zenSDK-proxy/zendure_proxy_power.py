@@ -17,6 +17,8 @@ PROXY_VERSION = "v0.1.32"
 POWER_SHORTFALL_SECONDS = 60
 # Match the Node-RED compensation deadband and ignore small AC metering discrepancies.
 POWER_SHORTFALL_MIN_WATTS = 25
+# A residual below 5 W can use an active device without waking another.
+MIN_ADDITIONAL_DEVICE_WATTS = 5
 POWER_REPORT_POLL_SECONDS = 10
 POWER_REPORT_MAX_GAP_SECONDS = 2 * POWER_REPORT_POLL_SECONDS
 SOC_LOCKSTEP_LOW_THRESHOLD = 10.0
@@ -284,7 +286,10 @@ def calc_active_count(
     active_count = prev
     while active_count < n:
         active_cap = sum(caps[:active_count])
-        if total_power <= active_cap * upper_scale:
+        wake_threshold = active_cap * upper_scale
+        if upper_scale == 1.0:
+            wake_threshold += MIN_ADDITIONAL_DEVICE_WATTS - 1
+        if total_power <= wake_threshold:
             break
         active_count += 1
 

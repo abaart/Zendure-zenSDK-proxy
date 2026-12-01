@@ -11,6 +11,14 @@ from typing import Optional
 
 
 @dataclass
+class ShortfallAllocation:
+    target: int
+    base_power: list[int]
+    measured_limits: dict[int, int]
+    allocated_power: list[int]
+
+
+@dataclass
 class DeviceState:
     ip: str = ""
     sn: str = ""
@@ -149,6 +157,7 @@ class ProxyState:
     fixed_setpoint_primary: int | None = None
     fixed_setpoint_support_watts: int = 0
     last_power_shortfall_limits: dict[int, int] = field(default_factory=dict)
+    last_shortfall_allocation: ShortfallAllocation | None = None
     standby_last_sent_by_sn: dict[str, float] = field(default_factory=dict)
     standby_write_lock: asyncio.Lock | None = None
 

@@ -29,6 +29,7 @@ from zendure_proxy_health import (
     record_post_results,
 )
 from zendure_proxy_power import (
+    MIN_ADDITIONAL_DEVICE_WATTS,
     POWER_REPORT_MAX_GAP_SECONDS,
     POWER_REPORT_POLL_SECONDS,
     POWER_SHORTFALL_MIN_WATTS,
@@ -43,7 +44,7 @@ from zendure_proxy_power import (
     split_equal_power,
 )
 from zendure_proxy_standby import manage_standby
-from zendure_proxy_state import DeviceState, ProxyState
+from zendure_proxy_state import DeviceState, ProxyState, ShortfallAllocation
 
 _POWER_KEYS = {"acMode", "inputLimit", "outputLimit"}
 _RUNTIME_MODE_KEYS = {"equalMode", "alwaysDualMode", "dualModeDamper"}
@@ -58,6 +59,7 @@ async def execute_post(
     logger: Callable,
     *,
     is_repeat: bool = False,
+    record_no_dispatch: Callable[[str], None] | None = None,
 ) -> dict:
     """
     Translate one HA POST into individual per-device commands.
@@ -74,6 +76,8 @@ async def execute_post(
     runtime_key = _first_runtime_mode_key(props)
     if runtime_key is not None:
         _apply_runtime_mode_prop(runtime_key, props[runtime_key], state)
+        if record_no_dispatch is not None:
+            record_no_dispatch("proxy_only")
         return payload
 
     device_props = {
@@ -86,6 +90,8 @@ async def execute_post(
     # ── Non-power properties: forward to all devices ──────────────────────────
     if not power_value_keys_present:
         if not device_props:
+            if record_no_dispatch is not None:
+                record_no_dispatch("proxy_only")
             runtime_payload = {"properties": {
                 key: props[key] for key in props if key in _RUNTIME_MODE_KEYS
             }}
@@ -100,6 +106,7 @@ async def execute_post(
                 state.fixed_setpoint_primary = None
                 state.fixed_setpoint_support_watts = 0
                 state.last_power_shortfall_limits.clear()
+                state.last_shortfall_allocation = None
                 for dev in devs:
                     dev.power_shortfall_since_ts = None
             state.ac_mode = mode
@@ -441,11 +448,21 @@ async def execute_post(
                 if idx != fixed_primary and watts < support_watts
             }
             compensation_limits[fixed_primary] = max(0, distribution_power - support_watts)
+    state.last_shortfall_allocation = None
     if compensation_limits and anti_payloads is None:
+        base_power = per_device.copy()
         added_watts = _compensate_power_shortfall(
             state, cfg, ac_mode, eligible, direction_caps, distribution_power,
             per_device, compensation_limits,
         )
+        state.last_shortfall_allocation = ShortfallAllocation(
+            distribution_power, base_power, compensation_limits, per_device.copy(),
+        )
+        state.devices_active_idx.extend(
+            idx for idx, power in enumerate(per_device)
+            if power > base_power[idx] and idx not in state.devices_active_idx
+        )
+        state.device_active_count = len(state.devices_active_idx)
         if added_watts and shortfall_limits.keys() != state.last_power_shortfall_limits.keys():
             logger(f"Power shortfall compensation: added {added_watts} W to other devices")
         if fixed_primary in compensation_limits and added_watts:
@@ -564,6 +581,8 @@ async def execute_post(
         state.last_post_payload = payload
 
     raw_responses = await asyncio.gather(*tasks) if tasks else []
+    if not tasks and record_no_dispatch is not None:
+        record_no_dispatch("no_targets")
     post_results = list(zip(task_indices, raw_responses))
     record_post_results(state, cfg, post_results)
     responses = [public_post_response(response) for response in raw_responses]
@@ -1294,14 +1313,15 @@ def _select_devices_by_capacity(
             ranked.sort(key=lambda idx: idx not in state.devices_active_idx)
 
     largest_first = sorted(ranked, key=lambda idx: caps[idx], reverse=True)
+    required = max(1, watts - MIN_ADDITIONAL_DEVICE_WATTS + 1)
     capacity = 0
     for count, idx in enumerate(largest_first, start=1):
         capacity += caps[idx]
-        if capacity >= watts:
+        if capacity >= required:
             # Keep the SoC order where possible, after minimising the number of devices.
             return list(next(
                 group for group in combinations(ranked, count)
-                if sum(caps[idx] for idx in group) >= watts
+                if sum(caps[idx] for idx in group) >= min(watts, capacity)
             ))
     return ranked
 
@@ -1623,7 +1643,21 @@ def power_control_repeat_payload(state: ProxyState, cfg: Config, timestamp: floa
         )
     )
     if same_shortfalls and fixed == state.fixed_setpoint_active and not support_changed:
-        return None
+        allocation = state.last_shortfall_allocation
+        if allocation is None:
+            return None
+        possible_power = allocation.base_power.copy()
+        _compensate_power_shortfall(
+            state, cfg, state.ac_mode, eligible_device_indices(state, cfg, current_ts=timestamp),
+            caps or _direction_caps(state, state.ac_mode), allocation.target,
+            possible_power, allocation.measured_limits,
+        )
+        previous_power = allocation.allocated_power
+        if (
+            sum(possible_power) == sum(previous_power)
+            and sum(power > 0 for power in possible_power) >= sum(power > 0 for power in previous_power)
+        ):
+            return None
     props = state.last_post_payload.get("properties") or {}
     return {"properties": {key: value for key, value in props.items() if key in _POWER_KEYS}}
 
@@ -1675,10 +1709,13 @@ def _compensate_power_shortfall(
         if remaining <= 0:
             break
         power = min(remaining, direction_caps[idx])
+        if (
+            power < MIN_ADDITIONAL_DEVICE_WATTS
+            and not _same_direction_power_command(state.devices[idx].latest_power_cmd, ac_mode)
+        ):
+            continue
         per_device[idx] = power
         remaining -= power
-        if idx not in state.devices_active_idx:
-            state.devices_active_idx.append(idx)
 
     # A previous recipient may still supply part of its command even if it is now limited.
     for idx, measured in measured_limits.items():
@@ -1693,10 +1730,6 @@ def _compensate_power_shortfall(
         addition = min(remaining, useful)
         per_device[idx] = cap if addition == useful else per_device[idx] + addition
         remaining -= addition
-        if idx not in state.devices_active_idx:
-            state.devices_active_idx.append(idx)
-
-    state.device_active_count = len(state.devices_active_idx)
     return available - remaining
 
 
