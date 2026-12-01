@@ -72,9 +72,9 @@ Gielz compatibility, and existing Home Assistant examples.
 3. Handle short Zendure outages more gently. `ZendureProxy` keeps Gielz working
    where possible, and `ZendureProxy` keeps following the requested power as
    closely as possible when one Zendure is slow or unavailable.
-4. Avoid request backlogs after a short outage. `RequestQueue.drain()` combines
-   queued GET requests and deduplicates queued POST requests, so old or duplicate
-   commands are not sent after Home Assistant has already sent newer commands.
+4. Avoid request backlogs after a short outage. Waiting GET callers share a
+   report round. `RequestQueue.drain_posts()` keeps the newest queued command
+   for each set of property keys and dispatches the survivors in arrival order.
 5. Make per-device problems visible. `MetricsRegistry` shows when a specific
    Zendure responds slowly, times out, or returns errors.
 6. Control more physical Zendures directly. `devices:` and `ip_zendure_1`
@@ -120,15 +120,19 @@ In plain English:
   `ZendureProxy` therefore tries to answer Home Assistant within
   `ha_get_response_timeout`, which defaults to 8 seconds, even when one or more
   Zendures has not answered yet.
-- A slow Zendure request is not cancelled immediately inside the proxy.
-  `DeviceClient` uses `zendure_request_timeout`, which defaults to 60 seconds.
-  When the Zendure answers later, `DeviceClient` writes the response to the
-  cache.
-- When Home Assistant needs an earlier answer, `ZendureProxy` returns the last
-  known good GET response while `get_cache_max_age`, which defaults to 300
-  seconds, has not expired. The proxy response can stay usable in Home Assistant
-  during a short delay or short outage of one Zendure, instead of becoming
-  `unavailable`.
+- A report round waits up to half of `ha_get_response_timeout` for newly
+  started device reads (4 seconds with the default settings). The remaining
+  time is available for queueing and returning the response to Home Assistant.
+  When every slot lacks usable data, the proxy can spend the remaining HA
+  budget waiting for the first successful read.
+  Healthy devices can receive writes while another device is still reading.
+- A slow device keeps its single outstanding GET until it replies or reaches
+  `zendure_request_timeout` (60 seconds by default). Later rounds can collect
+  that reply and keep reading the other devices. The report's
+  `proxyHealth.deviceReportStateBySlot` marks each slot as `fresh`, `cached`
+  or `unavailable`. `proxyHealth.lastSuccessfulGetAgeSecondsBySlot` gives
+  the age of each reading in seconds. A slot that has never answered has a null age. Each slot's cache expires after
+  `get_cache_max_age` (300 seconds by default).
 - `sensor.proxy_zendure_pool_healthy` is `Healthy` when all configured Zendures
   answer normally. The sensor is `Degraded` when one or more Zendures does not
   answer correctly.
@@ -442,7 +446,12 @@ for 60 seconds of fresh reports, the proxy raises the charge or discharge
 commands of other Zendures to cover the measured deficit. The proxy uses spare
 capacity on running units first and can wake an idle unit if needed. Per-device
 power limits, SoC protection and reserve mode still apply. The proxy removes
-the corresponding compensation when a fresh report shows recovery.
+the corresponding compensation when fresh reports establish recovery. At a fixed
+setpoint, a change of primary battery can transfer the measured support to an
+eligible helper. The new primary receives the full requested amount while the
+proxy measures its response. Support can briefly give the pool more than the
+requested power during that handover. The primary can resume solo operation
+when fresh reports show it can meet the target within the 25 W tolerance.
 
 The old numbered form still works through slot 10:
 
@@ -1028,12 +1037,10 @@ newest `inputLimit` value. The older waiting POST requests receive
 `{"ack":"pong"}` immediately. An old command is therefore not executed after
 Home Assistant has already sent a newer command.
 
-Each `DeviceClient` in `zendure_proxy_device_client.py` has its own outgoing
-`asyncio.Queue`. There is one outgoing queue per physical Zendure. The
-`DeviceClient` worker sends at most one request at a time to the same Zendure IP
-address. Overlapping requests to the same Zendure are avoided when the Zendure
-responds slowly because of Wi-Fi delay, packet loss, an internal Zendure task,
-or a change between charging and discharging.
+By default each `DeviceClient` owns a GET worker and a POST worker for its
+physical Zendure. Each worker sends one request at a time. Setting
+`separate_get_post_connections: false` makes both methods share one worker
+on that device. Other devices keep their own workers.
 
 `zendure_proxy_health.py` and the GET cache decide what happens when a Zendure
 stays slow for longer. When a GET round takes too long for Home Assistant,
@@ -1052,7 +1059,7 @@ GET` means that multiple waiting GET requests used one upstream GET round.
 requests that did not start their own upstream GET round because of coalescing.
 
 The log line `Queue cleanup: deduplicated ... queued POST requests` means that
-`RequestQueue.drain()` skipped older POST requests with the same property-key
+`RequestQueue.drain_posts()` skipped older POST requests with the same property-key
 set. `sensor.zendure_proxy_queue_post_deduplicated_total` counts the number of
 older POST requests that were skipped.
 `sensor.zendure_proxy_queue_post_deduplicated_groups_total` counts the number of
@@ -1066,6 +1073,20 @@ responses that came directly from `state.last_get_response` because
 `sensor.zendure_proxy_device_1_get_last_known_fallback_total` counts how often
 Zendure 1 did not return a fresh GET response and `build_combined_response(...)`
 therefore used `state.devices[0].last_response` for that device.
+
+Use the following HA counters to diagnose read failures. Each counts incoming
+HA requests, including callers that shared a device read.
+
+| Sensor | When the counter increases |
+| --- | --- |
+| `sensor.zendure_proxy_incoming_get_partial_fresh_total` | Some slots supplied fresh data and others supplied cached data or were unavailable. |
+| `sensor.zendure_proxy_incoming_get_timeout_cache_total` | The HA request deadline expired and the proxy served usable cache data. |
+| `sensor.zendure_proxy_incoming_get_no_usable_response_total` | The proxy had no usable report to return. |
+
+Device failures log the slot, HTTP method, elapsed time and exception type or
+HTTP status. Repeated failures for one slot and method produce a summary every
+five minutes while requests continue. A successful request logs recovery and
+the number of failures in the series.
 
 ## Reserve mode
 

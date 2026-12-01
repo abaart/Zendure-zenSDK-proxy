@@ -68,7 +68,8 @@ zendure_proxy:
   idle_connection_close_seconds: 600
 
   # GET cache and health behavior.
-  # Home Assistant receives a cached GET response after ha_get_response_timeout.
+  # A report waits up to half the HA deadline for newly started device reads.
+  # A pending slot can use its own unexpired cache while healthy slots update.
   # The proxy keeps using cached device data for get_cache_max_age seconds.
   # A recovered device must have successful outgoing GET requests for
   # get_recovery_window seconds before it is used for power distribution again.

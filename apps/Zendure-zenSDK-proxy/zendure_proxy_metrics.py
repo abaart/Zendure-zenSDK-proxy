@@ -943,11 +943,11 @@ _HELP = {
     "Relay switches": "Lifetime count of measured relay state changes for this Zendure device. The proxy compares outputPackPower and packInputPower from fresh GET responses; a transition between 0 W and more than 0 W counts as one switch.",
     "Incoming GET depth": "Number of incoming Home Assistant GET requests currently waiting in RequestQueue.",
     "Incoming POST depth": "Number of incoming Home Assistant POST requests currently waiting in RequestQueue.",
-    "GET batches": "Lifetime count of worker cycles where RequestQueue.drain() processed at least one queued GET request.",
-    "GET requests saved by coalescing": "Lifetime count of queued GET requests that did not trigger their own upstream Zendure GET. RequestQueue.drain() coalesces multiple waiting GET requests into one upstream GET round, then gives the same combined response to all waiting GET callers.",
-    "POST batches": "Lifetime count of POST key-set groups processed by RequestQueue.drain(). One drain can process multiple groups when queued POST payloads use different property key sets.",
-    "POST older requests skipped": "Lifetime count of old queued POST requests that RequestQueue.drain() did not send to Zendure devices. Example: three queued POST requests with the same properties key set produce two skipped old requests and one sent newest request.",
-    "POST key groups deduplicated": "Lifetime count of properties key-set groups where RequestQueue.drain() found more than one queued POST request. Example: three queued POST requests with only inputLimit count as one deduplicated key group.",
+    "GET batches": "Lifetime count of report worker cycles that answered at least one queued GET request.",
+    "GET requests saved by coalescing": "Lifetime count of queued GET requests that did not trigger their own upstream Zendure GET. The report worker collects callers from RequestQueue.drain_gets() and RequestQueue.drain_gets_nowait() and shares one upstream round.",
+    "POST batches": "Lifetime count of POST key-set groups processed by RequestQueue.drain_posts(). One drain can process multiple groups when queued POST payloads use different property key sets.",
+    "POST older requests skipped": "Lifetime count of old queued POST requests that RequestQueue.drain_posts() did not send to Zendure devices. Example: three queued POST requests with the same properties key set produce two skipped old requests and one sent newest request.",
+    "POST key groups deduplicated": "Lifetime count of properties key-set groups where RequestQueue.drain_posts() found more than one queued POST request. Example: three queued POST requests with only inputLimit count as one deduplicated key group.",
     "GET responses served from rate-limit cache": "Lifetime count of Home Assistant GET requests answered directly from state.last_get_response because request_ts - state.last_upstream_get_ts was inside get_rate_limit_window. No upstream Zendure GET round is started for that response.",
 }
 
