@@ -141,7 +141,6 @@ class DeviceMetrics:
     get: EndpointMetrics = field(default_factory=EndpointMetrics)
     post: EndpointMetrics = field(default_factory=EndpointMetrics)
     queue_depth: int = 0
-    active_request: int = 0
     last_success_ts: float = 0.0
     last_error_ts: float = 0.0
     get_last_known_fallback_total: int = 0
@@ -198,7 +197,6 @@ class MetricsRegistry:
 
     def start_outgoing(self, device_idx: int, method: str) -> None:
         device = self.devices[device_idx]
-        device.active_request = 1
         self._endpoint(device, method).start()
 
     def finish_outgoing(
@@ -210,7 +208,6 @@ class MetricsRegistry:
         timeout: bool = False,
     ) -> None:
         device = self.devices[device_idx]
-        device.active_request = 0
         self._endpoint(device, method).finish(latency_ms, success, timeout)
         if success:
             device.last_success_ts = _now()
@@ -336,7 +333,7 @@ class MetricsRegistry:
                 {
                     "idx": idx + 1,
                     "queue_depth": device.queue_depth,
-                    "active_request": device.active_request,
+                    "active_request": device.get.active + device.post.active,
                     "last_success_age_s": self._age(device.last_success_ts),
                     "last_error_age_s": self._age(device.last_error_ts),
                     "GET": self._endpoint_snapshot(device.get),

@@ -1967,6 +1967,18 @@ class ProxySensorCompatibilityTests(unittest.TestCase):
             sensors,
         )
 
+    def test_device_active_count_includes_overlapping_reads_and_writes(self) -> None:
+        for first, last in (("GET", "POST"), ("POST", "GET")):
+            with self.subTest(first=first):
+                metrics = MetricsRegistry(1)
+                metrics.start_outgoing(0, first)
+                metrics.start_outgoing(0, last)
+                self.assertEqual(metrics.snapshot()["devices"][0]["active_request"], 2)
+                metrics.finish_outgoing(0, first, 20, success=False, timeout=True)
+                self.assertEqual(metrics.snapshot()["devices"][0]["active_request"], 1)
+                metrics.finish_outgoing(0, last, 45, success=True)
+                self.assertEqual(metrics.snapshot()["devices"][0]["active_request"], 0)
+
     def test_metrics_dashboard_labels_five_minute_values(self) -> None:
         metrics = MetricsRegistry(1)
         metrics.start_incoming("GET")
