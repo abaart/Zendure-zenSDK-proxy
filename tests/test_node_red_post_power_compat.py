@@ -1865,34 +1865,39 @@ def test_distribution_uses_node_red_weighted_redistribution_after_max_clipping()
     ) == case["expected"]
 
 
-def test_dual_mode_damper_keeps_single_device_power() -> None:
+def test_dual_mode_damper_keeps_single_device_power(monkeypatch) -> None:
     state = _state(2)
-    state.latest_power_cmd = -700
-    state.devices[0].electric_level = 90
-    state.devices[1].electric_level = 20
-    state.devices_active_idx = [0]
-    state.single_mode_active_device = 0
+    state.latest_power_cmd = -600
     clients = [FakeDeviceClient(), FakeDeviceClient()]
+    cfg = Config(
+        device_ips=["ip1", "ip2"],
+        damper_enable=True,
+        single_mode_upper_pct=85,
+        damper_amount=4000,
+        damper_timer=60,
+    )
+    command_time = now()
+    monkeypatch.setattr("zendure_proxy_post_handler.now", lambda: command_time)
 
-    asyncio.run(
-        execute_post(
-            {"properties": {"acMode": 2, "outputLimit": 900}},
+    async def dispatch(watts):
+        await execute_post(
+            {"properties": {"acMode": 2, "outputLimit": watts}},
             clients,
             state,
-            Config(
-                device_ips=["ip1", "ip2"],
-                damper_enable=True,
-                damper_amount=200,
-                damper_timer=120,
-            ),
+            cfg,
             lambda *args, **kwargs: None,
         )
-    )
+        return [
+            client.post_payloads[-1]["properties"]["outputLimit"] for client in clients
+        ]
 
-    assert [client.post_payloads[0]["properties"]["outputLimit"] for client in clients] == [
-        800,
-        0,
-    ]
+    assert asyncio.run(dispatch(750)) == [750, 0]
+    assert asyncio.run(dispatch(1502)) == [800, 0]
+    assert state.devices_active_idx == [0]
+
+    command_time += 60
+    assert asyncio.run(dispatch(1502)) == [751, 751]
+    assert state.devices_active_idx == [0, 1]
 
 
 def test_dual_mode_damper_uses_active_device_cap_with_mixed_caps() -> None:
@@ -1908,12 +1913,13 @@ def test_dual_mode_damper_uses_active_device_cap_with_mixed_caps() -> None:
 
     asyncio.run(
         execute_post(
-            {"properties": {"acMode": 2, "outputLimit": 650}},
+            {"properties": {"acMode": 2, "outputLimit": 600}},
             clients,
             state,
             Config(
                 device_ips=["ip1", "ip2"],
                 damper_enable=True,
+                single_mode_upper_pct=85,
                 damper_amount=200,
                 damper_timer=120,
             ),

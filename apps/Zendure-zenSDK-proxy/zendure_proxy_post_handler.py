@@ -241,27 +241,33 @@ async def execute_post(
         )
     )
 
+    # Keep the wake threshold separate from what the running device can deliver.
+    damper_holding = False
+    active_idx = state.single_mode_active_device
     if (
         not invalid_direction
         and not capacity_only
         and not soc_boundary_active
         and not anti_activation_active
+        and not force_all
         and (cfg.damper_enable or state.dualmode_damper_enabled)
         and ac_mode == 2
         and len(eligible) >= 2
         and state.latest_power_cmd != 0
+        and state.device_active_count == 1
+        and state.devices_active_idx == [active_idx]
+        and active_idx in eligible_set
+        and _device_can_accept_direction_power(state, active_idx, ac_mode)
     ):
-        damper_upper = _single_mode_damper_upper(
-            state,
-            ac_mode,
-            eligible,
-            direction_caps,
-            cfg,
-            fallback_upper=upper,
-        )
-        distribution_power = _apply_single_mode_damper(
+        active_cap = direction_caps[active_idx]
+        damper_upper = cfg.single_mode_upper_pct / 100.0 * active_cap
+        damper_holding = _single_mode_damper_holds(
             distribution_power, state, damper_upper, now_ts, cfg
         )
+        if damper_holding:
+            distribution_power = min(distribution_power, active_cap)
+    else:
+        state.dualmode_damper_active = False
 
     # ── How many devices active? ──────────────────────────────────────────────
     previous_active_count = state.device_active_count
@@ -291,7 +297,7 @@ async def execute_post(
                 f"Fixed setpoint confirmed after {_FIXED_SETPOINT_SECONDS}s: "
                 f"{latest_power_cmd} W on {len(active)} device(s) before shortfall compensation"
             )
-    elif not invalid_direction:
+    elif not invalid_direction and not damper_holding:
         state.device_active_count = calc_active_count(
             state, ac_mode, distribution_power, upper, lower, force_all,
             cfg.device_change_diff,
@@ -361,7 +367,7 @@ async def execute_post(
     if invalid_direction:
         per_device = [0] * n
     else:
-        if capacity_only or soc_boundary_active or force_all:
+        if capacity_only or soc_boundary_active or force_all or damper_holding:
             _clear_transition_timers(state)
         per_device = _calc_per_device_power(
             state, ac_mode, distribution_power, direction_caps, cfg,
@@ -893,50 +899,21 @@ def _power_payload_for_device(
     return dp
 
 
-def _apply_single_mode_damper(
+def _single_mode_damper_holds(
     power: int,
     state: ProxyState,
     upper: float,
     now_ts: float,
     cfg: Config,
-) -> int:
+) -> bool:
     excess = power - upper
-    if excess <= 0:
+    if excess <= 0 or excess > cfg.damper_amount:
         state.dualmode_damper_active = False
-        return power
-    if state.device_active_count != 1:
-        return power
-    if excess > cfg.damper_amount:
-        state.dualmode_damper_active = False
-        return power
+        return False
     if not state.dualmode_damper_active:
         state.dualmode_damper_active = True
         state.dualmode_damper_start_ts = now_ts
-    if now_ts - state.dualmode_damper_start_ts < cfg.damper_timer:
-        return round(upper)
-    return power
-
-
-def _single_mode_damper_upper(
-    state: ProxyState,
-    ac_mode: int,
-    eligible: list[int],
-    direction_caps: list[int],
-    cfg: Config,
-    *,
-    fallback_upper: float,
-) -> float:
-    if state.device_active_count != 1:
-        return fallback_upper
-    active_idx = state.single_mode_active_device
-    if active_idx not in eligible and state.devices_active_idx:
-        active_idx = state.devices_active_idx[0]
-    if active_idx not in eligible or active_idx >= len(direction_caps):
-        return fallback_upper
-    cap = direction_caps[active_idx]
-    if cap <= 0:
-        return fallback_upper
-    return cfg.single_mode_upper_pct / 100.0 * cap
+    return now_ts - state.dualmode_damper_start_ts < cfg.damper_timer
 
 
 def _signed_power_cmd(ac_mode: int, power: int) -> int:
