@@ -92,7 +92,7 @@ class HaSensorPolicyConfigTests(unittest.TestCase):
                 interval = 0
             self.assertEqual(policy.change_interval, interval, entity_id)
         metrics = MetricsRegistry(3).flat_ha_sensors()
-        self.assertEqual(len(metrics), 60)
+        self.assertEqual(len(metrics), 63)
         for entity_id in metrics:
             self.assertEqual(publication_policy(entity_id).change_interval,
                              10 if entity_id.endswith("_depth") else 60)

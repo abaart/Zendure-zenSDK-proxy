@@ -152,6 +152,13 @@ class DeviceMetrics:
     relay_power_active: bool | None = None
 
 
+GET_OUTCOME_LABELS = {
+    "partial_fresh": "GET responses with partial fresh data",
+    "timeout_cache": "GET responses served from cache after the HA deadline",
+    "no_usable_response": "GET requests without a usable response",
+}
+
+
 class MetricsRegistry:
     """Small metrics registry with stable names for dashboards and Prometheus."""
 
@@ -166,6 +173,10 @@ class MetricsRegistry:
         self.incoming_queue_post_depth = 0
         self.incoming_get_rate_limited_cache_total = 0
         self.incoming_get_rate_limited_cache_activity = CounterActivity()
+        self.incoming_get_outcomes = dict.fromkeys(GET_OUTCOME_LABELS, 0)
+        self.incoming_get_outcome_activity = {
+            outcome: CounterActivity() for outcome in GET_OUTCOME_LABELS
+        }
         self.queue_get_batches_total = 0
         self.queue_get_batches_activity = CounterActivity()
         self.queue_get_coalesced_requests_total = 0
@@ -216,6 +227,10 @@ class MetricsRegistry:
     def record_incoming_get_rate_limited_cache(self) -> None:
         self.incoming_get_rate_limited_cache_total += 1
         self.incoming_get_rate_limited_cache_activity.record()
+
+    def record_incoming_get_outcome(self, outcome: str) -> None:
+        self.incoming_get_outcomes[outcome] += 1
+        self.incoming_get_outcome_activity[outcome].record()
 
     def record_device_get_last_known_fallback(self, device_idx: int) -> None:
         if not 0 <= device_idx < len(self.devices):
@@ -269,6 +284,15 @@ class MetricsRegistry:
             "incoming": {
                 method: self._endpoint_snapshot(metrics)
                 for method, metrics in self.incoming.items()
+            },
+            "incoming_get_outcomes": {
+                outcome: {
+                    "total": total,
+                    "activity": self.incoming_get_outcome_activity[outcome].snapshot(
+                        METRICS_WINDOW_S
+                    ),
+                }
+                for outcome, total in self.incoming_get_outcomes.items()
             },
             "queue": {
                 "incoming_get_depth": self.incoming_queue_get_depth,
@@ -367,6 +391,11 @@ class MetricsRegistry:
             snap["queue"]["incoming_get_rate_limited_cache_total"],
             _counter_attrs(),
         )
+        for outcome, stats in snap["incoming_get_outcomes"].items():
+            sensors[f"sensor.zendure_proxy_incoming_get_{outcome}_total"] = (
+                stats["total"],
+                _counter_attrs(),
+            )
         sensors["sensor.zendure_proxy_incoming_post_p95_ms"] = (
             round(snap["incoming"]["POST"]["latency"]["p95"], 1),
             {"unit_of_measurement": "ms"},
@@ -527,6 +556,11 @@ class MetricsRegistry:
               lambda value: setattr(self.incoming["GET"], "timeouts", value))
         apply("sensor.zendure_proxy_incoming_get_rate_limited_cache_total",
               lambda value: setattr(self, "incoming_get_rate_limited_cache_total", value))
+        for outcome in self.incoming_get_outcomes:
+            total = get_int(f"sensor.zendure_proxy_incoming_get_{outcome}_total")
+            if total is not None:
+                self.incoming_get_outcomes[outcome] = total
+                restored += 1
         apply("sensor.zendure_proxy_incoming_post_total",
               lambda value: setattr(self.incoming["POST"], "total", value))
         apply("sensor.zendure_proxy_incoming_post_errors_total",
@@ -588,6 +622,8 @@ class MetricsRegistry:
                 f"{snap['queue']['post_deduplicated_requests_total']}"
             ),
         ]
+        for outcome, stats in snap["incoming_get_outcomes"].items():
+            lines.append(f"zendure_proxy_incoming_get_{outcome}_total {stats['total']}")
         for method, metrics in snap["incoming"].items():
             label = f'method="{method.lower()}"'
             lines.append(f"zendure_proxy_incoming_requests_total{{{label}}} {metrics['total']}")
@@ -819,6 +855,10 @@ def _render_queue(snapshot: dict[str, Any]) -> str:
 
 def _render_cache(snapshot: dict[str, Any]) -> str:
     queue = snapshot["queue"]
+    outcome_rows = "".join(
+        _metric_activity_row(GET_OUTCOME_LABELS[outcome], stats["total"], stats["activity"])
+        for outcome, stats in snapshot["incoming_get_outcomes"].items()
+    )
     device_rows = "".join(
         _metric_activity_row(
             f"Zendure {device['idx']} GET last-known fallbacks",
@@ -833,6 +873,7 @@ def _render_cache(snapshot: dict[str, Any]) -> str:
 <table>
 {_activity_header_row()}
 {_metric_activity_row("GET responses served from rate-limit cache", queue['incoming_get_rate_limited_cache_total'], queue['incoming_get_rate_limited_cache_activity'])}
+{outcome_rows}
 {device_rows}
 </table>
 </div>

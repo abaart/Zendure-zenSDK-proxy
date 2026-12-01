@@ -1058,6 +1058,75 @@ class AppDaemonAsyncBoundaryTests(unittest.IsolatedAsyncioTestCase):
                 await processor
 
 
+class DeviceClientGetTests(unittest.IsolatedAsyncioTestCase):
+    async def test_malformed_http_200_reports_count_as_device_get_errors(self) -> None:
+        cases = [
+            ([], "HTTP 200 report must be an object, got list"),
+            ({}, "HTTP 200 report properties must be an object"),
+            (None, "HTTP 200 report must be an object, got NoneType"),
+            ({"properties": []}, "HTTP 200 report properties must be an object"),
+        ]
+        for payload, expected in cases:
+            with self.subTest(payload=payload):
+                logs = []
+                metrics = MetricsRegistry(1)
+                client = DeviceClient(
+                    "192.168.99.15",
+                    lambda msg, level="INFO": logs.append((msg, level)),
+                    metrics=metrics,
+                    idle_connection_close_seconds=0,
+                )
+                try:
+                    session = client._sessions["GET"]
+
+                    @contextlib.asynccontextmanager
+                    async def report(_url):
+                        async def read_json(**_kwargs):
+                            return payload
+
+                        yield types.SimpleNamespace(status=200, json=read_json)
+
+                    with patch.object(session, "get", report, create=True):
+                        self.assertIsNone(await client.get())
+                    self.assertEqual(metrics.snapshot()["devices"][0]["GET"]["errors"], 1)
+                    self.assertEqual(logs[0][1], "WARNING")
+                    self.assertIn(f"GET failed: ValueError {expected}", logs[0][0])
+                finally:
+                    await client.close()
+
+    async def test_worker_skips_cancelled_request_and_drains_its_queue(self) -> None:
+        client = DeviceClient(
+            "192.168.99.15", lambda *args, **kwargs: None, idle_connection_close_seconds=0
+        )
+        started = asyncio.Event()
+        release = asyncio.Event()
+        calls = 0
+
+        async def execute_get():
+            nonlocal calls
+            calls += 1
+            started.set()
+            await release.wait()
+            return {"properties": {}}
+
+        try:
+            with patch.object(client, "_execute_get", execute_get):
+                first = asyncio.create_task(client.get())
+                await asyncio.wait_for(started.wait(), timeout=1)
+                cancelled = asyncio.create_task(client.get())
+                await asyncio.sleep(0)
+                self.assertEqual(client._queues["GET"].qsize(), 1)
+                cancelled.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await cancelled
+                release.set()
+                self.assertEqual(await asyncio.wait_for(first, timeout=1), {"properties": {}})
+                await asyncio.wait_for(client._queues["GET"].join(), timeout=1)
+                self.assertEqual(calls, 1)
+        finally:
+            await client.close()
+
+
 class DeviceClientPostFailureTests(unittest.IsolatedAsyncioTestCase):
     async def test_post_http_error_codes_return_failure_marker(self) -> None:
         scenarios = [
@@ -1082,10 +1151,12 @@ class DeviceClientPostFailureTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(post_response_failed(response))
                 self.assertEqual(post_response_error(response), expected_error)
                 self.assertEqual(response["ack"], "pong")
+                self.assertEqual(logs[0][1], "WARNING")
                 self.assertIn(
-                    (f"Device 192.168.99.15 POST HTTP {status}", "WARNING"),
-                    logs,
+                    f"Zendure slot 1 (192.168.99.15) POST failed: HTTP {status}",
+                    logs[0][0],
                 )
+                self.assertIn("duration_ms=", logs[0][0])
                 await client.close()
 
     async def test_post_tcp_errors_return_failure_marker(self) -> None:
@@ -1128,8 +1199,37 @@ class DeviceClientPostFailureTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(post_response_error(response), expected_error)
                 self.assertEqual(response["ack"], "pong")
                 self.assertEqual(logs[0][1], "WARNING")
-                self.assertIn("Device 192.168.99.15 POST error:", logs[0][0])
+                self.assertIn(f"POST failed: {type(exc).__name__}", logs[0][0])
                 await client.close()
+
+    async def test_device_timeout_logs_summary_and_recovery(self) -> None:
+        logs = []
+        metrics = MetricsRegistry(2)
+        client = DeviceClient(
+            "192.168.99.11",
+            lambda msg, level="INFO": logs.append((msg, level)),
+            metrics=metrics,
+            device_idx=1,
+            idle_connection_close_seconds=0,
+        )
+        try:
+            await client.close_post_connection()
+            client._sessions["POST"] = _FakeAiohttpSession(exception=TimeoutError())
+            with patch("zendure_proxy_device_client.time.monotonic") as clock:
+                for tick in (10, 20, 310, 311):
+                    clock.return_value = tick
+                    await client._execute_post({})
+                self.assertEqual([level for _, level in logs], ["WARNING", "WARNING"])
+                self.assertIn("slot 2 (192.168.99.11) POST failed: TimeoutError", logs[0][0])
+                self.assertIn("failures_since_last_log=2 failures_in_streak=3", logs[1][0])
+                client._sessions["POST"] = _FakeAiohttpSession(status=200)
+                await client._execute_post({})
+                self.assertEqual(logs[2][1], "INFO")
+                self.assertIn("POST recovered", logs[2][0])
+                self.assertIn("failures_since_last_log=1 failures_in_streak=4", logs[2][0])
+            self.assertEqual(metrics.snapshot()["devices"][1]["POST"]["timeouts"], 4)
+        finally:
+            await client.close()
 
 
 class ProxySensorCompatibilityTests(unittest.TestCase):
@@ -1529,6 +1629,23 @@ class ProxySensorCompatibilityTests(unittest.TestCase):
         self.assertEqual(metrics.devices[0].get.total, 11)
         self.assertEqual(metrics.devices[0].get_last_known_fallback_total, 12)
         self.assertEqual(metrics.devices[0].relay_switches_total, 13)
+
+    def test_get_outcomes_publish_and_restore_separate_totals(self) -> None:
+        metrics = MetricsRegistry(1)
+        prefix = "sensor.zendure_proxy_incoming_get_"
+        totals = {"partial_fresh": 9, "timeout_cache": 3, "no_usable_response": 2}
+        restored = metrics.restore_counters_from_sensors(
+            {f"{prefix}{outcome}_total": str(total) for outcome, total in totals.items()}
+        )
+        self.assertEqual(restored, 3)
+        for outcome in totals:
+            metrics.record_incoming_get_outcome(outcome)
+        sensors = metrics.flat_ha_sensors()
+        for outcome, total in totals.items():
+            state, attrs = sensors[f"{prefix}{outcome}_total"]
+            self.assertEqual(state, total + 1)
+            self.assertEqual(attrs["state_class"], "total_increasing")
+        self.assertEqual(sensors[f"{prefix}rate_limited_cache_total"][0], 0)
 
     def test_metrics_restore_preserves_large_integer_counters(self) -> None:
         metrics = MetricsRegistry(1)

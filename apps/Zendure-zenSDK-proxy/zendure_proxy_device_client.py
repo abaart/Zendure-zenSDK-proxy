@@ -23,6 +23,10 @@ import aiohttp
 from zendure_proxy_health import post_failure_response
 
 
+# Match the metrics dashboard's five-minute diagnostic window.
+FAILURE_LOG_INTERVAL_SECONDS = 300
+
+
 def build_device_url(ip: str, endpoint: str, local_proxy_url: str = "") -> str:
     """Build Zendure device URL, including Node-RED testdevice loopback URLs."""
     endpoint = endpoint.strip("/")
@@ -66,6 +70,7 @@ class DeviceClient:
         self._log = logger
         self._metrics = metrics
         self._device_idx = device_idx
+        self._failure_streaks: dict[str, tuple[float, int, int]] = {}
         self._local_proxy_url = ""
         self._request_timeout = request_timeout
         self._separate_get_post_connections = separate_get_post_connections
@@ -126,6 +131,8 @@ class DeviceClient:
             request = await queue.get()
             self._set_queue_depth()
             try:
+                if request.future.cancelled():
+                    continue
                 if request.method == "GET":
                     result = await self._execute_get()
                 else:
@@ -152,25 +159,58 @@ class DeviceClient:
                 queue.task_done()
                 self._set_queue_depth()
 
+    def _log_failure(self, method: str, started_at: float, detail: str) -> None:
+        finished_at = time.monotonic()
+        last_logged_at, total, pending = self._failure_streaks.get(method, (0.0, 0, 0))
+        total += 1
+        pending += 1
+        if total == 1 or finished_at - last_logged_at >= FAILURE_LOG_INTERVAL_SECONDS:
+            subject = f"Zendure slot {self._device_idx + 1} ({self.ip}) {method}"
+            summary = f" failures_since_last_log={pending} failures_in_streak={total}"
+            self._log(
+                f"{subject} failed: {detail} duration_ms={(finished_at - started_at) * 1000:.1f}"
+                + summary,
+                level="WARNING",
+            )
+            last_logged_at, pending = finished_at, 0
+        self._failure_streaks[method] = (last_logged_at, total, pending)
+
+    def _log_recovery(self, method: str, started_at: float) -> None:
+        streak = self._failure_streaks.pop(method, None)
+        if streak is not None:
+            _, total, pending = streak
+            self._log(
+                f"Zendure slot {self._device_idx + 1} ({self.ip}) {method} recovered "
+                f"duration_ms={(time.monotonic() - started_at) * 1000:.1f} "
+                f"failures_since_last_log={pending} failures_in_streak={total}",
+                level="INFO",
+            )
+
     async def _execute_get(self) -> Optional[dict]:
         start = time.monotonic()
         if self._metrics is not None:
             self._metrics.start_outgoing(self._device_idx, "GET")
         success = False
+        timeout = False
         session = await self._start_request("GET")
         try:
             async with session.get(
                 build_device_url(self.ip, "properties/report", self._local_proxy_url)
             ) as resp:
                 if resp.status == 200:
+                    result = await resp.json(content_type=None)
+                    if not isinstance(result, dict):
+                        raise ValueError(f"HTTP 200 report must be an object, got {type(result).__name__}")
+                    if not isinstance(result.get("properties"), dict):
+                        raise ValueError("HTTP 200 report properties must be an object")
                     success = True
-                    return await resp.json(content_type=None)
-                self._log(
-                    f"Device {self.ip} GET HTTP {resp.status}", level="WARNING"
-                )
+                    self._log_recovery("GET", start)
+                    return result
+                self._log_failure("GET", start, f"HTTP {resp.status}")
                 return None
         except Exception as exc:
-            self._log(f"Device {self.ip} GET error: {exc}", level="WARNING")
+            timeout = isinstance(exc, (TimeoutError, asyncio.TimeoutError))
+            self._log_failure("GET", start, f"{type(exc).__name__} {exc}".rstrip())
             return None
         finally:
             if self._metrics is not None:
@@ -179,6 +219,7 @@ class DeviceClient:
                     "GET",
                     (time.monotonic() - start) * 1000.0,
                     success,
+                    timeout,
                 )
             await self._finish_request("GET")
 
@@ -187,6 +228,7 @@ class DeviceClient:
         if self._metrics is not None:
             self._metrics.start_outgoing(self._device_idx, "POST")
         success = False
+        timeout = False
         session = await self._start_request("POST")
         try:
             async with session.post(
@@ -194,14 +236,15 @@ class DeviceClient:
                 json=payload,
             ) as resp:
                 if resp.status == 200:
+                    result = await resp.json(content_type=None)
                     success = True
-                    return await resp.json(content_type=None)
-                self._log(
-                    f"Device {self.ip} POST HTTP {resp.status}", level="WARNING"
-                )
+                    self._log_recovery("POST", start)
+                    return result
+                self._log_failure("POST", start, f"HTTP {resp.status}")
                 return post_failure_response(f"POST HTTP {resp.status}")
         except Exception as exc:
-            self._log(f"Device {self.ip} POST error: {exc}", level="WARNING")
+            timeout = isinstance(exc, (TimeoutError, asyncio.TimeoutError))
+            self._log_failure("POST", start, f"{type(exc).__name__} {exc}".rstrip())
             return post_failure_response(_exception_message(exc))
         finally:
             if self._metrics is not None:
@@ -210,6 +253,7 @@ class DeviceClient:
                     "POST",
                     (time.monotonic() - start) * 1000.0,
                     success,
+                    timeout,
                 )
             await self._finish_request("POST")
 
