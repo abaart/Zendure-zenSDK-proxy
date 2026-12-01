@@ -110,6 +110,24 @@ def build_proxy_ha_sensors(response: dict, battery_order_raw: Any = None) -> Sen
             state_class="measurement",
             device_class="power",
         )
+        sent_power = props.get(f"sentPowerCmd_{idx}")
+        reported_limit = props.get(f"reportedPowerLimit_{idx}")
+        add(
+            f"sensor.zendure_{idx}_vermogensopdracht_verstuurd",
+            "unavailable" if idx > configured_count else "unknown" if sent_power is None else sent_power,
+            f"Zendure {idx} Verstuurde vermogensopdracht",
+            unit_of_measurement="W",
+            device_class="power",
+            proxy_last_successful_get_at=None,
+        )
+        add(
+            f"sensor.zendure_{idx}_vermogenslimiet_gerapporteerd",
+            "unavailable" if slot_unavailable or idx > configured_count
+            else "unknown" if reported_limit is None else reported_limit,
+            f"Zendure {idx} Gerapporteerde vermogenslimiet",
+            unit_of_measurement="W",
+            device_class="power",
+        )
         directed_power = (
             "unavailable"
             if slot_unavailable

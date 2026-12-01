@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from zendure_proxy_config import Config
-from zendure_proxy_get_handler import _update_device_state, build_combined_response
+from zendure_proxy_get_handler import _update_device_state, build_combined_response, cached_get_response
 from zendure_proxy_ha_sensors import build_proxy_ha_sensors
 from zendure_proxy_power import now
 from zendure_proxy_state import DeviceState, ProxyState
@@ -26,6 +26,48 @@ def _state_for(results: list[dict], active_idx: list[int] | None = None) -> Prox
     for idx, result in enumerate(results):
         _update_device_state(idx, result, state)
     return state
+
+
+def test_sent_power_zero_is_distinct_from_device_reported_limit() -> None:
+    report = device_response(1, "SN1", properties={"acMode": 1, "inputLimit": 600})
+    state = _state_for([report])
+    cfg = Config(device_ips=["ip1"])
+    sent = "sensor.zendure_1_vermogensopdracht_verstuurd"
+    reported = "sensor.zendure_1_vermogenslimiet_gerapporteerd"
+    initial = build_combined_response([report], state, cfg)
+    assert initial["properties"]["latestPowerCmd_1"] == 600
+    sensors = build_proxy_ha_sensors(initial)
+    assert sensors[sent][0] == "unknown"
+    assert sensors[reported][0] == 600
+
+    state.latest_power_message_ts = now()
+    state.devices[0].has_power_allocation = True
+    planned = build_combined_response([report], state, cfg)
+    assert planned["properties"]["latestPowerCmd"] == 0
+    assert planned["properties"]["latestPowerCmd_1"] == 0
+    assert build_proxy_ha_sensors(planned)[sent][0] == "unknown"
+
+    state.last_get_response = planned
+    state.latest_get_ts = state.latest_power_message_ts
+    state.devices[0].last_successful_get_ts = state.latest_get_ts
+    state.devices[0].record_sent_power_command(0)
+    cached = cached_get_response(state, cfg, reason="rate_limited")
+    sensors = build_proxy_ha_sensors(cached)
+    assert sensors[sent][0] == 0
+    assert sensors[reported][0] == 600
+    assert cached["properties"]["inputLimit_1"] == 600
+
+
+def test_missing_device_report_is_distinct_from_reported_idle() -> None:
+    report = device_response(1, "SN1", properties={"acMode": 0})
+    state = _state_for([report])
+    state.devices.append(DeviceState(ip="ip2"))
+    state.device_count = 2
+    response = build_combined_response([report, None], state, Config(device_ips=["ip1", "ip2"]))
+    assert response["properties"]["reportedPowerLimit_1"] == 0
+    assert response["properties"]["reportedPowerLimit_2"] == "unavailable"
+    sensors = build_proxy_ha_sensors(response)
+    assert sensors["sensor.zendure_2_vermogenslimiet_gerapporteerd"][0] == "unavailable"
 
 
 def test_combined_response_uses_node_red_aggregate_rules_for_two_devices() -> None:

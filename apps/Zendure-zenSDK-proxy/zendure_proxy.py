@@ -88,22 +88,6 @@ class ZendureProxy(hass.Hass):
                 self._proxy_log(f"MQTT reconnect listener failed: {exc}", level="WARNING")
         await self._restore_metrics_counters_from_ha()
 
-        self._clients: list[DeviceClient] = [
-            DeviceClient(
-                ip,
-                self._proxy_log,
-                self._metrics,
-                idx,
-                request_timeout=self._cfg.zendure_request_timeout,
-                separate_get_post_connections=(
-                    self._cfg.separate_get_post_connections
-                ),
-                idle_connection_close_seconds=(
-                    self._cfg.idle_connection_close_seconds
-                ),
-            )
-            for idx, ip in enumerate(self._cfg.device_ips)
-        ]
         self._state = ProxyState(
             device_count=len(self._cfg.device_ips),
             devices=[
@@ -127,6 +111,23 @@ class ZendureProxy(hass.Hass):
             dualmode_damper_enabled=self._cfg.damper_enable,
             startup_ts=now(),
         )
+        self._clients: list[DeviceClient] = [
+            DeviceClient(
+                ip,
+                self._proxy_log,
+                self._metrics,
+                idx,
+                request_timeout=self._cfg.zendure_request_timeout,
+                on_power_command_sent=self._state.devices[idx].record_sent_power_command,
+                separate_get_post_connections=(
+                    self._cfg.separate_get_post_connections
+                ),
+                idle_connection_close_seconds=(
+                    self._cfg.idle_connection_close_seconds
+                ),
+            )
+            for idx, ip in enumerate(self._cfg.device_ips)
+        ]
         self._queue = RequestQueue()
 
         self._processor_task = asyncio.ensure_future(self._processor())
@@ -1112,6 +1113,11 @@ class ZendureProxy(hass.Hass):
                     level="WARNING",
                 )
         restored = self._metrics.restore_counters_from_sensors(states)
+        for idx in range(len(self._metrics.devices)):
+            entity_id = f"sensor.zendure_proxy_device_{idx + 1}_post_diagnostics"
+            entity = await self._get_entity_state(entity_id)
+            if entity and isinstance(entity.get("attributes"), dict):
+                self._metrics.restore_device_post_diagnostics(idx, entity["attributes"])
         if restored:
             self._proxy_log(f"Restored {restored} metric counters from Home Assistant")
 
@@ -1310,6 +1316,7 @@ class ZendureProxy(hass.Hass):
                 status = 400
                 return {"error": "Expected a JSON object with object-valued properties"}, status
             if not self._cfg.device_ips:
+                self._metrics.record_incoming_post_unsent("no_devices")
                 status = 200
                 return {"ack": "pong"}, status
 
@@ -1448,7 +1455,11 @@ class ZendureProxy(hass.Hass):
 
     async def _process_write_queue(self) -> None:
         while True:
-            posts = await self._queue.drain_posts()
+            posts = await self._queue.drain_posts(
+                lambda count: self._metrics.record_incoming_post_unsent(
+                    "expired_before_dispatch", count
+                )
+            )
             await self._record_incoming_depths()
             skipped_count = sum(len(skipped) for _, _, skipped in posts)
             self._metrics.record_queue_batch(
@@ -1468,10 +1479,12 @@ class ZendureProxy(hass.Hass):
                             if not fut.done():
                                 fut.set_result({"ack": "pong"})
                         if latest_fut.done():
+                            self._metrics.record_incoming_post_unsent("expired_before_dispatch")
                             continue
                         try:
                             response = await execute_post(
                                 payload, self._clients, self._state, self._cfg, self._proxy_log,
+                                record_no_dispatch=self._metrics.record_incoming_post_unsent,
                             )
                         except Exception as exc:
                             self._proxy_log(f"POST execution failed: {exc}", level="ERROR")

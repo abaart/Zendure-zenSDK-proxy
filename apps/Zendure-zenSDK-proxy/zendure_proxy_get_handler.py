@@ -518,16 +518,19 @@ def build_combined_response(
     for i in range(slot_count):
         s = f"_{i+1}"
         dp = sources[i].get("properties", {})
-        device_power_cmd = (
-            devs[i].latest_power_cmd or _reported_power_cmd(dp)
-            if i in included
-            else 0
-        )
+        dev = devs[i]
+        device_power_cmd = 0
+        if i in included:
+            has_proxy_command = (
+                dev.has_power_allocation or dev.latest_power_cmd or dev.last_sent_power_cmd is not None
+            )
+            device_power_cmd = dev.latest_power_cmd if has_proxy_command else _reported_power_cmd(dp)
         device_power_cmds.append(device_power_cmd)
         resp[f"product{s}"] = sources[i].get("product", "")
         resp[f"sn{s}"] = devs[i].sn
         props[f"electricLevel{s}"] = devs[i].electric_level
         props[f"latestPowerCmd{s}"] = device_power_cmd
+        props[f"reportedPowerLimit{s}"] = _reported_power_limit(dp) if i in included else None
         props[f"acMode{s}"] = dp.get("acMode", 0)
         props[f"inputLimit{s}"] = dp.get("inputLimit", 0)
         props[f"outputLimit{s}"] = dp.get("outputLimit", 0)
@@ -574,7 +577,11 @@ def build_combined_response(
         props[f"gridOffMode{s}"] = 2
 
     # ── Proxy metadata ─────────────────────────────────────────────────────────
-    latest_power_cmd = state.latest_power_cmd or _reported_power_cmd(props)
+    latest_power_cmd = (
+        state.latest_power_cmd
+        if state.latest_power_cmd or state.latest_power_message_ts
+        else _reported_power_cmd(props)
+    )
     props["activeDevice"] = _active_device_mask(
         state,
         latest_power_cmd=latest_power_cmd,
@@ -785,6 +792,20 @@ def _reported_power_cmd(props: dict) -> int:
     if ac_mode == 2:
         return -max(0, _int(props.get("outputLimit", 0)))
     return 0
+
+
+def _reported_power_limit(props: dict) -> int | None:
+    try:
+        mode = int(props["acMode"])
+        if mode == 0:
+            return 0
+        if mode == 1:
+            return max(0, int(props["inputLimit"]))
+        if mode == 2:
+            return -max(0, int(props["outputLimit"]))
+    except (KeyError, TypeError, ValueError, OverflowError):
+        pass
+    return None
 
 
 def _int(value: Any, default: int = 0) -> int:

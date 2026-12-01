@@ -31,7 +31,9 @@ class DeviceState:
     configured_charge_max_watts: Optional[int] = None
     configured_discharge_max_watts: Optional[int] = None
     gridoff_mode: int = 2
-    latest_power_cmd: int = 0      # Last power command (W) sent to this device
+    latest_power_cmd: int = 0      # Last power allocation (W) calculated for this device
+    has_power_allocation: bool = False
+    last_sent_power_cmd: int | None = None  # HTTP request body written to transport
     latest_power_cmd_change_ts: float = 0.0
     power_shortfall_since_ts: float | None = None
     power_shortfall_sample_ts: float = 0.0
@@ -54,6 +56,9 @@ class DeviceState:
     latest_get_included: bool = True
     standby_task: Optional[asyncio.Task] = None
     standby_device: bool = False
+
+    def record_sent_power_command(self, watts: int) -> None:
+        self.last_sent_power_cmd = watts
 
     @property
     def effective_charge_max_watts(self) -> int:

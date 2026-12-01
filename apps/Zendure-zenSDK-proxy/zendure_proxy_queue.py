@@ -15,6 +15,7 @@ POST deduplication
 from __future__ import annotations
 
 import asyncio
+from typing import Callable
 
 
 # One property-key group returned by drain_posts().
@@ -57,12 +58,15 @@ class RequestQueue:
             self._get_event.clear()
         return gets
 
-    async def drain_posts(self) -> list[PostGroup]:
+    async def drain_posts(self, on_expired: Callable[[int], None] | None = None) -> list[PostGroup]:
         await self._post_event.wait()
         async with self._lock:
             posts = self._pending_posts
             self._pending_posts = []
             self._post_event.clear()
+        expired = sum(fut.done() for _, fut in posts)
+        if expired and on_expired is not None:
+            on_expired(expired)
         return _dedup_posts(posts)
 
     def has_pending_posts(self) -> bool:

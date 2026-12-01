@@ -15,13 +15,15 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from dataclasses import dataclass
+from functools import cache
+import json
 import math
 import time
 from typing import Callable, Optional
 
 import aiohttp
 
-from zendure_proxy_health import post_failure_response
+from zendure_proxy_health import POST_ERROR_KEY, POST_FAILED_KEY, post_failure_response
 
 
 # Match the metrics dashboard's five-minute diagnostic window.
@@ -104,6 +106,42 @@ def build_device_url(ip: str, endpoint: str, local_proxy_url: str = "") -> str:
     return f"http://{ip}/{endpoint}"
 
 
+def _power_command_body(payload: dict, on_sent: Callable[[int], None]) -> dict:
+    props = payload.get("properties") or {}
+    if "inputLimit" not in props and "outputLimit" not in props:
+        return {"json": payload}
+    try:
+        charge = max(0, int(props.get("inputLimit", 0)))
+        discharge = max(0, int(props.get("outputLimit", 0)))
+        mode = int(props.get("acMode", 0))
+    except (TypeError, ValueError, OverflowError):
+        return {"json": payload}
+    if charge and discharge and mode not in (1, 2):
+        return {"json": payload}
+    watts = charge if mode == 1 else -discharge if mode == 2 else charge - discharge
+
+    return {"data": _power_command_body_type()(payload, lambda: on_sent(watts))}
+
+
+@cache
+def _power_command_body_type():
+    class PowerCommandBody(aiohttp.payload.JsonPayload):
+        def __init__(self, value: dict, on_sent: Callable[[], None]) -> None:
+            super().__init__(value)
+            self._on_sent = on_sent
+
+        async def write(self, writer):
+            await super().write(writer)
+            self._on_sent()
+
+        async def write_with_length(self, writer, content_length):
+            await super().write_with_length(writer, content_length)
+            if content_length is None or content_length >= self.size:
+                self._on_sent()
+
+    return PowerCommandBody
+
+
 def _exception_message(exc: Exception) -> str:
     message = str(exc).strip()
     return message if message else "POST returned no response"
@@ -114,6 +152,7 @@ class DeviceRequest:
     method: str
     payload: Optional[dict]
     future: asyncio.Future
+    reason: str = "ha_call"
 
 
 class DeviceClient:
@@ -128,11 +167,14 @@ class DeviceClient:
         request_timeout: float = 60.0,
         separate_get_post_connections: bool = True,
         idle_connection_close_seconds: float = 600.0,
+        on_power_command_sent: Callable[[int], None] | None = None,
     ):
         self.ip = ip
         self._log = logger
         self._metrics = metrics
+        self._on_power_command_sent = on_power_command_sent
         self._device_idx = device_idx
+        self._last_post_payload_json: str | None = None
         self._failure_streaks: dict[str, tuple[float, int, int]] = {}
         self._local_proxy_url = ""
         self._request_timeout = request_timeout
@@ -173,18 +215,18 @@ class DeviceClient:
         """Queue GET /properties/report and await the worker result."""
         return await self._enqueue("GET", None)
 
-    async def post(self, payload: dict) -> dict:
+    async def post(self, payload: dict, *, reason: str = "ha_call") -> dict:
         """Queue POST /properties/write and await the worker result."""
-        return await self._enqueue("POST", payload)
+        return await self._enqueue("POST", payload, reason)
 
     def set_local_proxy_url(self, local_proxy_url: str) -> None:
         """Store the last proxy URL for testdevice loopback requests."""
         self._local_proxy_url = local_proxy_url
 
-    async def _enqueue(self, method: str, payload: Optional[dict]):
+    async def _enqueue(self, method: str, payload: Optional[dict], reason: str = "ha_call"):
         fut: asyncio.Future = asyncio.get_event_loop().create_future()
         await self._queues[method].put(
-            DeviceRequest(method=method, payload=payload, future=fut)
+            DeviceRequest(method=method, payload=payload, future=fut, reason=reason)
         )
         self._set_queue_depth()
         return await fut
@@ -195,11 +237,15 @@ class DeviceClient:
             self._set_queue_depth()
             try:
                 if request.future.cancelled():
+                    if request.method == "POST" and self._metrics is not None:
+                        self._metrics.record_device_post_result(
+                            self._device_idx, request.reason, "before_dispatch_cancelled", False
+                        )
                     continue
                 if request.method == "GET":
                     result = await self._execute_get()
                 else:
-                    result = await self._execute_post(request.payload or {})
+                    result = await self._execute_post(request.payload or {}, reason=request.reason)
                 if not request.future.done():
                     request.future.set_result(result)
             except asyncio.CancelledError:
@@ -255,8 +301,9 @@ class DeviceClient:
             self._metrics.start_outgoing(self._device_idx, "GET")
         success = False
         timeout = False
-        session = await self._start_request("GET")
+        session = None
         try:
+            session = await self._start_request("GET")
             async with session.get(
                 build_device_url(self.ip, "properties/report", self._local_proxy_url)
             ) as resp:
@@ -280,29 +327,65 @@ class DeviceClient:
                     success,
                     timeout,
                 )
-            await self._finish_request("GET")
+            if session is not None:
+                await self._finish_request("GET")
 
-    async def _execute_post(self, payload: dict) -> dict:
+    async def _execute_post(self, payload: dict, *, reason: str = "ha_call") -> dict:
         start = time.monotonic()
         if self._metrics is not None:
             self._metrics.start_outgoing(self._device_idx, "POST")
         success = False
         timeout = False
-        session = await self._start_request("POST")
+        session = None
+        identical = False
+        outcome = "before_dispatch_error"
+        http_status = None
         try:
-            async with session.post(
+            session = await self._start_request("POST")
+            payload_json = json.dumps(payload, sort_keys=True) if self._metrics is not None else None
+            request_body = (
+                _power_command_body(payload, self._on_power_command_sent)
+                if self._on_power_command_sent is not None else {"json": payload}
+            )
+            request = session.post(
                 build_device_url(self.ip, "properties/write", self._local_proxy_url),
-                json=payload,
-            ) as resp:
-                if resp.status == 200:
+                **request_body,
+            )
+            identical = payload_json is not None and payload_json == self._last_post_payload_json
+            self._last_post_payload_json = payload_json
+            outcome = "transport_error"
+            async with request as resp:
+                http_status = resp.status
+                if http_status == 200:
                     result = await resp.json(content_type=None)
-                    success = True
-                    self._log_recovery("POST", start)
+                    outcome = "unrecognized_reply"
+                    if isinstance(result, dict):
+                        acknowledged = result.get("success")
+                        code = result.get("code")
+                        if acknowledged is False:
+                            outcome = "rejected"
+                        elif acknowledged is True and (code is None or (type(code) is int and code == 0)):
+                            outcome = "confirmed"
+                    success = outcome != "rejected"
+                    if success:
+                        self._log_recovery("POST", start)
+                    else:
+                        error = "HTTP 200 device rejected the command"
+                        self._log_failure("POST", start, error)
+                        return {**result, POST_FAILED_KEY: True, POST_ERROR_KEY: error}
                     return result
+                outcome = "http_error"
                 self._log_failure("POST", start, f"HTTP {resp.status}")
                 return post_failure_response(f"POST HTTP {resp.status}")
+        except asyncio.CancelledError:
+            outcome = "cancelled" if outcome != "before_dispatch_error" else "before_dispatch_cancelled"
+            raise
         except Exception as exc:
             timeout = isinstance(exc, (TimeoutError, asyncio.TimeoutError))
+            if timeout and outcome == "transport_error":
+                outcome = "timeout"
+            elif http_status == 200 and isinstance(exc, (ValueError, UnicodeError)):
+                outcome = "decode_error"
             self._log_failure("POST", start, f"{type(exc).__name__} {exc}".rstrip())
             return post_failure_response(_exception_message(exc))
         finally:
@@ -314,7 +397,11 @@ class DeviceClient:
                     success,
                     timeout,
                 )
-            await self._finish_request("POST")
+                self._metrics.record_device_post_result(
+                    self._device_idx, reason, outcome, identical, http_status,
+                )
+            if session is not None:
+                await self._finish_request("POST")
 
     async def close_post_connection(self) -> None:
         """Close the POST HTTP session so the next POST creates a fresh socket."""

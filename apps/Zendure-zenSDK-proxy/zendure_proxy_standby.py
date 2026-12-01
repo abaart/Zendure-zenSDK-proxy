@@ -64,7 +64,7 @@ async def manage_standby(
             dev.standby_task = None
             if dev.smart_mode == 0 and (per_device[i] > 0 or i in protected_set):
                 response = await clients[i].post(
-                    {"sn": dev.sn, "properties": {"smartMode": 1}}
+                    {"sn": dev.sn, "properties": {"smartMode": 1}}, reason="wake"
                 )
                 record_post_results(state, cfg, [(i, response)])
                 if post_response_failed(response):
@@ -123,7 +123,8 @@ async def _delayed_standby(
                         "outputLimit": 0,
                         "inputLimit": 0,
                     },
-                }
+                },
+                reason="standby",
             )
             if cfg is not None:
                 record_post_results(state, cfg, [(idx, response)])

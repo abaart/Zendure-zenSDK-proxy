@@ -117,6 +117,7 @@ from zendure_proxy_health import (  # noqa: E402
     post_failure_response,
     post_response_error,
     post_response_failed,
+    public_post_response,
     record_get_results,
     response_with_proxy_health,
 )
@@ -957,7 +958,7 @@ class AppDaemonAsyncBoundaryTests(unittest.IsolatedAsyncioTestCase):
                 await slow_release.wait()
                 return _device(1, "SN1", output_pack_power=71)
 
-            async def post(self, payload):
+            async def post(self, payload, *, reason="ha_call"):
                 return {"ack": "pong"}
 
         class HealthyClient:
@@ -967,7 +968,7 @@ class AppDaemonAsyncBoundaryTests(unittest.IsolatedAsyncioTestCase):
                 self.get_calls += 1
                 return _device(2, "SN2", output_pack_power=200 + self.get_calls)
 
-            async def post(self, payload):
+            async def post(self, payload, *, reason="ha_call"):
                 if payload["properties"].get("gridOffMode") == 1:
                     healthy_written.set()
                 return {"ack": "pong"}
@@ -1165,7 +1166,7 @@ class AppDaemonAsyncBoundaryTests(unittest.IsolatedAsyncioTestCase):
                 self.cap = cap
                 self.output = 0
 
-            async def post(self, payload):
+            async def post(self, payload, *, reason="ha_call"):
                 self.output = payload["properties"].get("outputLimit", self.output)
                 return await super().post(payload)
 
@@ -1402,6 +1403,216 @@ class DeviceClientGetTests(unittest.IsolatedAsyncioTestCase):
 
 
 class DeviceClientPostFailureTests(unittest.IsolatedAsyncioTestCase):
+    async def test_post_handler_records_ha_repeat_and_proxy_only_requests(self) -> None:
+        from zendure_proxy_post_handler import execute_post
+
+        metrics = MetricsRegistry(1)
+        configure = Config(device_ips=["ip1"])
+        state = ProxyState(device_count=1, devices=[DeviceState(ip="ip1")])
+        logger = lambda *args, **kwargs: None
+        client = DeviceClient("ip1", logger, metrics=metrics, idle_connection_close_seconds=0)
+        try:
+            await client.close_post_connection()
+            client._sessions["POST"] = _FakeAiohttpSession(data={"success": True, "code": 0})
+            call = {"properties": {"minSoc": 100}}
+            await execute_post(call, [client], state, configure, logger)
+            await execute_post(call, [client], state, configure, logger, is_repeat=True)
+            await execute_post(
+                {"properties": {"equalMode": 1}}, [client], state, configure, logger,
+                record_no_dispatch=metrics.record_incoming_post_unsent,
+            )
+            device = metrics.devices[0]
+            self.assertEqual(device.post_reasons, {"ha_call": 1, "automatic_repeat": 1})
+            self.assertEqual(device.post_identical_by_reason, {"automatic_repeat": 1})
+            self.assertEqual(metrics.incoming_post_unsent["proxy_only"], 1)
+        finally:
+            await client.close()
+
+    async def test_post_diagnostics_count_reasons_identical_payloads_and_outcomes(self) -> None:
+        metrics = MetricsRegistry(1)
+        client = DeviceClient(
+            "192.168.99.15", lambda *args, **kwargs: None, metrics=metrics,
+            idle_connection_close_seconds=0,
+        )
+        try:
+            await client.close_post_connection()
+            client._sessions["POST"] = _FakeAiohttpSession(data={"success": True, "code": 0})
+            await client.post({"properties": {"acMode": 1, "inputLimit": 10}})
+            await client.post(
+                {"properties": {"inputLimit": 10, "acMode": 1}}, reason="automatic_repeat"
+            )
+            client._sessions["POST"] = _FakeAiohttpSession(status=503)
+            await client.post({"properties": {"smartMode": 0}}, reason="standby")
+            client._sessions["POST"] = _FakeAiohttpSession(exception=TimeoutError())
+            await client.post({"properties": {"smartMode": 1}}, reason="wake")
+            with patch.object(client, "_start_request", side_effect=OSError()):
+                await client.post({"properties": {"smartMode": 1}}, reason="wake")
+                await client.get()
+            self.assertEqual(metrics.snapshot()["devices"][0]["active_request"], 0)
+        finally:
+            await client.close()
+
+        sensor_id = "sensor.zendure_proxy_device_1_post_diagnostics"
+        outcome, attrs = metrics.flat_ha_sensors()[sensor_id]
+        self.assertEqual(outcome, "before_dispatch_error")
+        self.assertEqual(attrs["identical_by_reason_totals"], {"automatic_repeat": 1})
+        self.assertEqual(attrs["reason_totals"], {
+            "ha_call": 1, "automatic_repeat": 1, "standby": 1, "wake": 1,
+        })
+        self.assertEqual(attrs["outcome_totals"], {
+            "confirmed": 2, "http_error": 1, "timeout": 1, "before_dispatch_error": 1,
+        })
+        self.assertEqual(attrs["last_result"]["reason"], "wake")
+        self.assertFalse(attrs["last_result"]["identical_payload"])
+        restored = MetricsRegistry(1)
+        restored.restore_device_post_diagnostics(0, attrs)
+        self.assertEqual(restored.flat_ha_sensors()[sensor_id], (outcome, attrs))
+
+    async def test_post_classifies_http_200_and_preserves_device_json(self) -> None:
+        metrics = MetricsRegistry(1)
+        client = DeviceClient(
+            "192.168.99.15", lambda *args, **kwargs: None, metrics=metrics,
+            idle_connection_close_seconds=0,
+        )
+        try:
+            await client.close_post_connection()
+            for data, expected in (
+                ({"success": True, "code": 0}, "confirmed"),
+                ({"success": False, "code": 7}, "rejected"),
+                ({"success": True, "code": 7}, "unrecognized_reply"),
+                ({"code": 7}, "unrecognized_reply"),
+                ({"ack": "pong"}, "unrecognized_reply"),
+            ):
+                client._sessions["POST"] = _FakeAiohttpSession(data=data)
+                response = await client.post({})
+                self.assertEqual(post_response_failed(response), expected == "rejected")
+                self.assertEqual(public_post_response(response), data)
+                result = metrics.devices[0].last_post_result
+                self.assertEqual(result["outcome"], expected)
+                self.assertEqual(result["http_status"], 200)
+
+            async def cannot_decode(self, content_type=None):
+                raise json.JSONDecodeError("Invalid JSON", "", 0)
+
+            with patch.object(_FakeAiohttpResponse, "json", cannot_decode):
+                self.assertTrue(post_response_failed(await client.post({})))
+            self.assertEqual(metrics.devices[0].last_post_result["outcome"], "decode_error")
+            self.assertEqual(metrics.devices[0].last_post_result["http_status"], 200)
+        finally:
+            await client.close()
+
+    async def test_device_rejection_leaves_standby_unconfirmed_and_records_failure(self) -> None:
+        from zendure_proxy_standby import _delayed_standby, now
+
+        stamp = now()
+        cfg = Config(device_ips=["ip1", "ip2"], standby_charging=True, standby_timer=1)
+        device = DeviceState(ip="ip1", smart_mode=1, latest_power_cmd_zero_ts=stamp - 2)
+        state = ProxyState(
+            device_count=2, devices=[device, DeviceState(ip="ip2")],
+            devices_active_idx=[1], device_active_count=1,
+            latest_power_cmd=600, latest_get_ts=stamp,
+        )
+        logger = lambda *args, **kwargs: None
+        client = DeviceClient("ip1", logger, idle_connection_close_seconds=0)
+        try:
+            await client.close_post_connection()
+            client._sessions["POST"] = _FakeAiohttpSession(data={"success": False, "code": 7})
+            await _delayed_standby(0, state, [client], 0, logger, cfg=cfg)
+            self.assertEqual(device.smart_mode, 1)
+            self.assertFalse(device.standby_device)
+            self.assertEqual(state.standby_last_sent_by_sn, {})
+            self.assertEqual(device.last_successful_post_ts, 0)
+            self.assertGreater(device.last_failed_post_ts, 0)
+            self.assertEqual(device.last_post_error, "HTTP 200 device rejected the command")
+            self.assertNotIn(0, eligible_device_indices(state, cfg))
+        finally:
+            await client.close()
+
+    async def test_rejected_smart_mode_writes_keep_device_state_and_public_reply(self) -> None:
+        cfg = Config(device_ips=["ip1"])
+        logger = lambda *args, **kwargs: None
+        rejection = {"success": False, "code": 7, "messageId": 4}
+        client = DeviceClient("ip1", logger, idle_connection_close_seconds=0)
+        try:
+            await client.close_post_connection()
+            client._sessions["POST"] = _FakeAiohttpSession(data=rejection)
+            device = DeviceState(ip="ip1", smart_mode=1)
+            state = ProxyState(device_count=1, devices=[device])
+            self.assertEqual(await execute_post(
+                {"properties": {"smartMode": 0}}, [client], state, cfg, logger,
+            ), [rejection])
+            self.assertEqual(device.smart_mode, 1)
+
+            device = DeviceState(ip="ip1", smart_mode=0, standby_device=True)
+            state = ProxyState(device_count=1, devices=[device])
+            self.assertEqual(await execute_post(
+                {"properties": {"acMode": 1, "inputLimit": 600}}, [client], state, cfg, logger,
+            ), [rejection])
+            payload = client._sessions["POST"].posts[-1][1]
+            self.assertEqual(payload["properties"]["smartMode"], 1)
+            self.assertEqual(device.smart_mode, 0)
+            self.assertTrue(device.standby_device)
+        finally:
+            await client.close()
+
+    async def test_post_queue_reports_expired_separately_from_deduplication(self) -> None:
+        from zendure_proxy_queue import RequestQueue
+
+        queue = RequestQueue()
+        expired = await queue.enqueue_post({"properties": {"inputLimit": 1}})
+        expired.cancel()
+        older = await queue.enqueue_post({"properties": {"inputLimit": 2}})
+        newest = await queue.enqueue_post({"properties": {"inputLimit": 3}})
+        unprocessed_counts = []
+        self.assertEqual(await queue.drain_posts(unprocessed_counts.append), [
+            ({"properties": {"inputLimit": 3}}, newest, [older])
+        ])
+        self.assertEqual(unprocessed_counts, [1])
+
+    async def test_post_records_power_only_after_body_write(self) -> None:
+        import zendure_proxy_device_client as client_module
+
+        class FakeJsonPayload:
+            def __init__(self, value):
+                self.value = value
+
+            async def write(self, writer):
+                await writer(self.value)
+
+        state = DeviceState()
+        client = DeviceClient("ip1", lambda *args, **kwargs: None,
+                              on_power_command_sent=state.record_sent_power_command)
+        body_written = False
+
+        @contextlib.asynccontextmanager
+        async def post(_url, *, data):
+            if not body_written:
+                raise ConnectionRefusedError()
+
+            async def write_body(value):
+                self.assertEqual(value, {"properties": {"inputLimit": 0}})
+                self.assertIsNone(state.last_sent_power_cmd)
+
+            await data.write(write_body)
+            self.assertEqual(state.last_sent_power_cmd, 0)
+            yield types.SimpleNamespace(status=500)
+
+        try:
+            with (
+                patch.object(client_module.aiohttp, "payload",
+                             types.SimpleNamespace(JsonPayload=FakeJsonPayload), create=True),
+                patch.object(client._sessions["POST"], "post", post, create=True),
+            ):
+                payload = {"properties": {"inputLimit": 0}}
+                self.assertTrue(post_response_failed(await client.post(payload)))
+                self.assertIsNone(state.last_sent_power_cmd)
+                body_written = True
+                self.assertTrue(post_response_failed(await client.post(payload)))
+                self.assertEqual(state.last_sent_power_cmd, 0)
+        finally:
+            client_module._power_command_body_type.cache_clear()
+            await client.close()
+
     async def test_post_http_error_codes_return_failure_marker(self) -> None:
         scenarios = [
             ("invalid payload", 400, "POST HTTP 400"),
@@ -2511,7 +2722,7 @@ class _FakeClient:
         self.posts = []
         self._post_response = post_response
 
-    async def post(self, payload: dict) -> dict:
+    async def post(self, payload: dict, *, reason: str = "ha_call") -> dict:
         self.posts.append(payload)
         return self._post_response or {"ack": "pong"}
 
@@ -2683,6 +2894,9 @@ class _FakeMetrics:
         return None
 
     def record_incoming_get_outcome(self, _outcome: str) -> None:
+        return None
+
+    def record_incoming_post_unsent(self, _reason: str, _count: int = 1) -> None:
         return None
 
     def record_incoming_get_rate_limited_cache(self) -> None:
@@ -3073,8 +3287,12 @@ class SensorPublicationRuntimeTests(unittest.IsolatedAsyncioTestCase):
             proxy.register_endpoint = lambda *_args: result("endpoint")
             proxy.register_route = lambda *_args: result("route")
             proxy.run_every = run_every
-            with patch("zendure_proxy.DeviceClient", lambda *_args, **_kwargs: object()):
+            with patch("zendure_proxy.DeviceClient") as device_client:
                 await proxy.initialize()
+            sent_command = device_client.call_args.kwargs["on_power_command_sent"]
+            self.assertIsNone(proxy._state.devices[0].last_sent_power_cmd)
+            sent_command(0)
+            self.assertEqual(proxy._state.devices[0].last_sent_power_cmd, 0)
             proxy._processor_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await proxy._processor_task

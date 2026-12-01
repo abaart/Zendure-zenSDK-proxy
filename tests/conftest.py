@@ -118,7 +118,7 @@ class FakeDeviceClient:
         self.get_calls += 1
         return self.get_response
 
-    async def post(self, payload: dict) -> dict:
+    async def post(self, payload: dict, *, reason: str = "ha_call") -> dict:
         self.post_payloads.append(payload)
         return {"ack": "pong"}
 

@@ -74,7 +74,7 @@ class HaSensorPolicyConfigTests(unittest.TestCase):
 
     def test_every_generated_proxy_and_metric_sensor_has_approved_policy(self):
         sensors = build_proxy_ha_sensors({"properties": {}, "packData": []})
-        self.assertEqual(len(sensors), 92)
+        self.assertEqual(len(sensors), 98)
         for entity_id in sensors:
             policy = publication_policy(entity_id)
             daily = entity_id.endswith(("_serienummer", "_ip_adres")) or entity_id == "sensor.zendure_proxy_versie"
@@ -92,7 +92,7 @@ class HaSensorPolicyConfigTests(unittest.TestCase):
                 interval = 0
             self.assertEqual(policy.change_interval, interval, entity_id)
         metrics = MetricsRegistry(3).flat_ha_sensors()
-        self.assertEqual(len(metrics), 63)
+        self.assertEqual(len(metrics), 70)
         for entity_id in metrics:
             self.assertEqual(publication_policy(entity_id).change_interval,
                              10 if entity_id.endswith("_depth") else 60)

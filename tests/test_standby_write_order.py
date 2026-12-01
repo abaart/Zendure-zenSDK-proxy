@@ -23,7 +23,7 @@ class StandbyWriteOrderTests(unittest.IsolatedAsyncioTestCase):
         posts = []
 
         class Client:
-            async def post(self, payload):
+            async def post(self, payload, *, reason="ha_call"):
                 posts.append(payload)
                 return {"ack": "pong"}
 

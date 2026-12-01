@@ -25,6 +25,7 @@ from zendure_proxy_config import Config
 from zendure_proxy_device_client import DeviceClient
 from zendure_proxy_health import (
     eligible_device_indices,
+    post_response_failed,
     public_post_response,
     record_post_results,
 )
@@ -69,6 +70,7 @@ async def execute_post(
     go through the full distribution algorithm.
     """
     props = dict(payload.get("properties") or {})
+    reason = "automatic_repeat" if is_repeat else "ha_call"
     n = state.device_count
     devs = state.devices
     eligible = eligible_device_indices(state, cfg)
@@ -130,18 +132,22 @@ async def execute_post(
                 if devs[i].sn
                 else {"properties": dict(device_outbound_props)}
             )
-            tasks.append((i, device_outbound_props, client.post(dp)))
+            tasks.append((i, device_outbound_props, client.post(dp, reason=reason)))
+        if not tasks and record_no_dispatch is not None:
+            record_no_dispatch("no_targets")
         raw_responses = await asyncio.gather(*(task for _, _, task in tasks))
         record_post_results(state, cfg, [
             (i, response) for (i, _, _), response in zip(tasks, raw_responses)
         ])
-        for i, device_outbound_props, _ in tasks:
-            if "smartMode" in device_outbound_props:
+        smart_mode_updated = set()
+        for (i, device_outbound_props, _), response in zip(tasks, raw_responses):
+            if "smartMode" in device_outbound_props and not post_response_failed(response):
                 devs[i].smart_mode = _int(device_outbound_props["smartMode"])
+                smart_mode_updated.add(i)
         responses = [public_post_response(response) for response in raw_responses]
 
         if _int(outbound_props.get("smartMode", -1), -1) == 1:
-            passive = eligible_set - set(state.devices_active_idx)
+            passive = smart_mode_updated - set(state.devices_active_idx)
             stamp = now()
             for idx in passive:
                 if (
@@ -490,6 +496,7 @@ async def execute_post(
     # ── Send commands to all devices in parallel ───────────────────────────────
     tasks = []
     task_indices = []
+    waking_indices = set()
     for i, client in enumerate(clients):
         if i not in eligible_set:
             _record_device_power_command(devs[i], 0, now_ts)
@@ -547,15 +554,14 @@ async def execute_post(
         )
         if wake_standby_device:
             dp["smartMode"] = 1
-            devs[i].smart_mode = 1
-            devs[i].standby_device = False
-            devs[i].latest_power_cmd_zero_ts = 0.0
+            waking_indices.add(i)
         _record_ac_mode_command(devs[i], dp, now_ts)
         device_payload: dict = {"properties": dp}
         if devs[i].sn:
             device_payload["sn"] = devs[i].sn
-        if not _suppress_standby_post(devs[i], dp):
-            tasks.append(client.post(device_payload))
+        if wake_standby_device or not _suppress_standby_post(devs[i], dp):
+            device_reason = f"{reason}_wake" if wake_standby_device else reason
+            tasks.append(client.post(device_payload, reason=device_reason))
             task_indices.append(i)
         _record_device_power_command(devs[i], signed_power, now_ts)
 
@@ -585,6 +591,11 @@ async def execute_post(
         record_no_dispatch("no_targets")
     post_results = list(zip(task_indices, raw_responses))
     record_post_results(state, cfg, post_results)
+    for i, response in post_results:
+        if i in waking_indices and not post_response_failed(response):
+            devs[i].smart_mode = 1
+            devs[i].standby_device = False
+            devs[i].latest_power_cmd_zero_ts = 0.0
     responses = [public_post_response(response) for response in raw_responses]
 
     await manage_standby(state, clients, ac_mode, per_device, cfg, logger)
@@ -770,6 +781,7 @@ def _power_ac_mode(props: dict, current_ac_mode: int) -> int:
 
 
 def _record_device_power_command(dev, signed_power: int, now_ts: float) -> None:
+    dev.has_power_allocation = True
     previous_power = dev.latest_power_cmd
     if signed_power != previous_power:
         dev.latest_power_cmd_change_ts = now_ts

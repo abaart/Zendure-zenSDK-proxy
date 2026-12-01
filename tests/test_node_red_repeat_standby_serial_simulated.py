@@ -744,5 +744,8 @@ class _FakeMetrics:
     def record_incoming_get_outcome(self, _outcome: str) -> None:
         return None
 
+    def record_incoming_post_unsent(self, _reason: str, _count: int = 1) -> None:
+        return None
+
     def record_incoming_get_rate_limited_cache(self) -> None:
         return None

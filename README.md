@@ -142,6 +142,10 @@ In plain English:
   not return a usable response. Examples are no answer within
   `zendure_request_timeout`, which defaults to 60 seconds, a broken connection,
   an HTTP error, or a response that the proxy cannot process.
+- The proxy validates numeric fields used for aggregation and control before
+  accepting a device report. For example, a null `electricLevel` leaves that
+  slot's last successful reading and timestamp intact. Other batteries can
+  still supply fresh data in the same round.
 - When a Zendure health state changes,
   `ZendureProxy._publish_health_transition_sensors(...)` immediately checks
   `sensor.proxy_zendure_pool_healthy`, `sensor.zendure_actief_device`,
@@ -452,6 +456,22 @@ eligible helper. The new primary receives the full requested amount while the
 proxy measures its response. Support can briefly give the pool more than the
 requested power during that handover. The primary can resume solo operation
 when fresh reports show it can meet the target within the 25 W tolerance.
+
+If an eligible helper returns while the primary still falls short, the proxy
+recalculates the allocation as soon as the helper can contribute. A new
+command from HA is optional. During shortfall compensation the proxy leaves
+an idle battery asleep for a residual of 1–4 W. Fixed-setpoint selection also
+accepts up to 4 W below target to avoid starting another battery. A 5 W
+residual can use a spare battery when the existing SoC and capacity rules allow.
+
+For each slot, compare the following HA sensors to investigate a handover.
+`sensor.zendure_1_vermogensopdracht_verstuurd` shows the last power command
+written to the HTTP connection for slot 1, including an explicit 0 W.
+`sensor.zendure_1_vermogenslimiet_gerapporteerd` shows the limit in the
+battery's report. Positive values mean charging and negative values mean
+discharging. The sent value starts as unknown after a restart. The two
+values can differ while the next device report is pending. Actual AC power
+is available separately through `sensor.zendure_1_vermogen_aansturing`.
 
 The old numbered form still works through slot 10:
 
@@ -1066,6 +1086,23 @@ older POST requests that were skipped.
 property-key groups where more than one queued POST request existed. Example:
 three queued POST requests with only `inputLimit` produce two skipped older POST
 requests and one deduplicated property-key group.
+
+Use `sensor.zendure_proxy_device_1_post_diagnostics` (one sensor per configured
+slot) or **Device POST Diagnostics** on the AppDaemon metrics page to inspect
+why the proxy sent writes. `reason_totals` counts transport attempts by Home
+Assistant call, automatic repeat, standby, or wake. `identical_by_reason_totals`
+counts attempts with the same JSON payload as the preceding transport attempt
+on the same slot. The payload comparison starts again after an AppDaemon
+restart. `outcome_totals` distinguishes device confirmations, rejections,
+unrecognized replies, decode errors, HTTP errors, timeouts, transport failures
+and cancellations. `last_result` records the most recent reason, outcome and
+HTTP status when available. Use the reported device power to check the physical
+response.
+
+Incoming POSTs can also expire before dispatch, be handled by the proxy alone,
+or have no configured or eligible target. The separate
+`sensor.zendure_proxy_incoming_post_*_total` counters on the metrics page cover
+those cases alongside the existing queue deduplication counter.
 
 `sensor.zendure_proxy_incoming_get_rate_limited_cache_total` counts GET
 responses that came directly from `state.last_get_response` because

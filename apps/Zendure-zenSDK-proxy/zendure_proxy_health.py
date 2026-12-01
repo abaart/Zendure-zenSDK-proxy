@@ -18,6 +18,7 @@ from zendure_proxy_state import DeviceState, ProxyState
 DYNAMIC_SLOT_KEYS = (
     "electricLevel",
     "latestPowerCmd",
+    "reportedPowerLimit",
     "outputPackPower",
     "packInputPower",
     "outputHomePower",
@@ -317,6 +318,9 @@ def response_with_proxy_health(
 ) -> dict:
     ts = now() if current_ts is None else current_ts
     result = copy.deepcopy(response)
+    props = result.setdefault("properties", {})
+    for idx, dev in enumerate(state.devices[:state.device_count], 1):
+        props[f"sentPowerCmd_{idx}"] = dev.last_sent_power_cmd
     summary = health_summary(state, cfg, current_ts=ts)
     cache_age = (
         ts - state.latest_get_ts

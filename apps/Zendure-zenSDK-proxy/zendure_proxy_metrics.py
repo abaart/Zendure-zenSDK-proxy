@@ -149,6 +149,10 @@ class DeviceMetrics:
     )
     relay_switches_total: int = 0
     relay_power_active: bool | None = None
+    post_reasons: dict[str, int] = field(default_factory=dict)
+    post_identical_by_reason: dict[str, int] = field(default_factory=dict)
+    post_outcomes: dict[str, int] = field(default_factory=dict)
+    last_post_result: dict[str, Any] = field(default_factory=dict)
 
 
 GET_OUTCOME_LABELS = {
@@ -156,6 +160,20 @@ GET_OUTCOME_LABELS = {
     "timeout_cache": "GET responses served from cache after the HA deadline",
     "no_usable_response": "GET requests without a usable response",
 }
+POST_UNSENT_REASONS = {
+    "no_devices": "POSTs skipped because no devices are configured",
+    "expired_before_dispatch": "POSTs expired before dispatch",
+    "proxy_only": "POSTs handled by the proxy without a device command",
+    "no_targets": "POSTs without an eligible device command",
+}
+POST_RESULT_REASONS = (
+    "ha_call", "automatic_repeat", "ha_call_wake", "automatic_repeat_wake", "standby", "wake"
+)
+POST_RESULT_OUTCOMES = (
+    "confirmed", "rejected", "unrecognized_reply", "decode_error",
+    "http_error", "transport_error", "timeout",
+    "cancelled", "before_dispatch_error", "before_dispatch_cancelled",
+)
 
 
 class MetricsRegistry:
@@ -168,6 +186,7 @@ class MetricsRegistry:
             "POST": EndpointMetrics(),
         }
         self.devices = [DeviceMetrics() for _ in range(device_count)]
+        self.incoming_post_unsent = dict.fromkeys(POST_UNSENT_REASONS, 0)
         self.incoming_queue_get_depth = 0
         self.incoming_queue_post_depth = 0
         self.incoming_get_rate_limited_cache_total = 0
@@ -216,6 +235,24 @@ class MetricsRegistry:
 
     def set_outgoing_queue_depth(self, device_idx: int, depth: int) -> None:
         self.devices[device_idx].queue_depth = max(0, int(depth))
+
+    def record_incoming_post_unsent(self, reason: str, count: int = 1) -> None:
+        self.incoming_post_unsent[reason] += count
+
+    def record_device_post_result(
+        self, device_idx: int, reason: str, outcome: str, identical: bool,
+        http_status: int | None = None,
+    ) -> None:
+        device = self.devices[device_idx]
+        if outcome not in ("before_dispatch_error", "before_dispatch_cancelled"):
+            device.post_reasons[reason] = device.post_reasons.get(reason, 0) + 1
+        device.post_outcomes[outcome] = device.post_outcomes.get(outcome, 0) + 1
+        if identical:
+            device.post_identical_by_reason[reason] = device.post_identical_by_reason.get(reason, 0) + 1
+        device.last_post_result = {
+            "reason": reason, "outcome": outcome, "identical_payload": identical,
+            "http_status": http_status, "recorded_at": time.time(),
+        }
 
     def set_incoming_queue_depth(self, get_depth: int, post_depth: int) -> None:
         self.incoming_queue_get_depth = max(0, int(get_depth))
@@ -291,6 +328,7 @@ class MetricsRegistry:
                 }
                 for outcome, total in self.incoming_get_outcomes.items()
             },
+            "incoming_post_unsent": self.incoming_post_unsent.copy(),
             "queue": {
                 "incoming_get_depth": self.incoming_queue_get_depth,
                 "incoming_post_depth": self.incoming_queue_post_depth,
@@ -347,6 +385,12 @@ class MetricsRegistry:
                         )
                     ),
                     "relay_switches_total": device.relay_switches_total,
+                    "post_diagnostics": {
+                        "reason_totals": device.post_reasons.copy(),
+                        "identical_by_reason_totals": device.post_identical_by_reason.copy(),
+                        "outcome_totals": device.post_outcomes.copy(),
+                        "last_result": device.last_post_result.copy(),
+                    },
                 }
                 for idx, device in enumerate(self.devices)
             ],
@@ -446,9 +490,17 @@ class MetricsRegistry:
             snap["queue"]["post_deduplicated_requests_total"],
             _counter_attrs(),
         )
+        for reason, count in snap["incoming_post_unsent"].items():
+            sensors[f"sensor.zendure_proxy_incoming_post_{reason}_total"] = (
+                count, _counter_attrs(),
+            )
 
         for device in snap["devices"]:
             idx = device["idx"]
+            post = device["post_diagnostics"]
+            sensors[f"sensor.zendure_proxy_device_{idx}_post_diagnostics"] = (
+                post["last_result"].get("outcome", "unknown"), post,
+            )
             sensors[f"sensor.zendure_proxy_device_{idx}_queue_depth"] = (
                 device["queue_depth"],
                 {},
@@ -568,6 +620,11 @@ class MetricsRegistry:
               lambda value: setattr(self, "queue_get_coalesced_requests_total", value))
         apply("sensor.zendure_proxy_queue_post_deduplicated_total",
               lambda value: setattr(self, "queue_post_deduplicated_requests_total", value))
+        for reason in self.incoming_post_unsent:
+            value = get_int(f"sensor.zendure_proxy_incoming_post_{reason}_total")
+            if value is not None:
+                self.incoming_post_unsent[reason] = value
+                restored += 1
 
         cleanup_total = get_int("sensor.zendure_proxy_queue_cleanup_total")
         if (
@@ -598,6 +655,23 @@ class MetricsRegistry:
             )
 
         return restored
+
+    def restore_device_post_diagnostics(self, idx: int, attributes: dict) -> None:
+        device = self.devices[idx]
+        for key, totals, allowed in (
+            ("reason_totals", device.post_reasons, POST_RESULT_REASONS),
+            ("identical_by_reason_totals", device.post_identical_by_reason, POST_RESULT_REASONS),
+            ("outcome_totals", device.post_outcomes, POST_RESULT_OUTCOMES),
+        ):
+            saved = attributes.get(key)
+            if isinstance(saved, dict):
+                totals.update({
+                    name: value for name, value in saved.items()
+                    if name in allowed and type(value) is int and value >= 0
+                })
+        result = attributes.get("last_result")
+        if isinstance(result, dict) and result.get("outcome") in POST_RESULT_OUTCOMES:
+            device.last_post_result = result.copy()
 
     def prometheus_lines(self) -> list[str]:
         """Return simple text metrics that can later power /metrics export."""
@@ -833,6 +907,10 @@ def _render_incoming(snapshot: dict[str, Any]) -> str:
 
 def _render_queue(snapshot: dict[str, Any]) -> str:
     queue = snapshot["queue"]
+    unsent_rows = "".join(
+        _metric_activity_row(POST_UNSENT_REASONS[reason], count)
+        for reason, count in snapshot["incoming_post_unsent"].items()
+    )
     return f"""<section>
 <h2>Queue Cleanup</h2>
 <div class="table-wrap">
@@ -845,6 +923,7 @@ def _render_queue(snapshot: dict[str, Any]) -> str:
 {_metric_activity_row("POST batches", queue['post_batches_total'], queue['post_batches_activity'])}
 {_metric_activity_row("POST older requests skipped", queue['post_deduplicated_requests_total'], queue['post_deduplicated_requests_activity'])}
 {_metric_activity_row("POST key groups deduplicated", queue['post_deduplicated_groups_total'], queue['post_deduplicated_groups_activity'])}
+{unsent_rows}
 </table>
 </div>
 </section>"""
@@ -879,7 +958,26 @@ def _render_cache(snapshot: dict[str, Any]) -> str:
 
 def _render_devices(snapshot: dict[str, Any]) -> str:
     rows = []
+    post_rows = []
     for device in snapshot["devices"]:
+        post = device["post_diagnostics"]
+        counts = [
+            html.escape(", ".join(f"{key}: {value}" for key, value in values.items()))
+            for values in (
+                post["reason_totals"], post["identical_by_reason_totals"], post["outcome_totals"],
+            )
+        ]
+        last = post["last_result"]
+        last_result = (
+            f"{last['reason']}, {last['outcome']}"
+            if "reason" in last and "outcome" in last else ""
+        )
+        if last.get("http_status") is not None:
+            last_result += f" (HTTP {last['http_status']})"
+        post_rows.append(
+            f"<tr><td>{device['idx']}</td><td>{counts[0]}</td><td>{counts[1]}</td>"
+            f"<td>{counts[2]}</td><td>{html.escape(last_result)}</td></tr>"
+        )
         for method in ("GET", "POST"):
             metrics = device[method]
             rows.append(
@@ -908,6 +1006,11 @@ def _render_devices(snapshot: dict[str, Any]) -> str:
 <table>
 {_header_row(["Device", "Method", "Total", "Errors", "Timeouts", "Req/s 5m", "Samples 5m", "Error 5m", "Avg 5m ms", "P95 5m ms", "Max 5m ms", "Queue", "Active", "Last success", "Last error", "Relay switches"], {"Req/s 5m", "Queue"})}
 {''.join(rows)}
+</table>
+<h3>Device POST Diagnostics</h3>
+<table>
+{_header_row(["Device", "Reasons", "Identical payloads by reason", "Outcomes", "Latest result"])}
+{''.join(post_rows)}
 </table>
 </div>
 </section>"""
@@ -938,6 +1041,10 @@ _HELP = {
     "Last success": "Age of the latest successful outgoing request for this Zendure device. The value is never until the first success is recorded.",
     "Last error": "Age of the latest failed outgoing request for this Zendure device. The value is never until the first error is recorded.",
     "Relay switches": "Lifetime count of measured relay state changes for this Zendure device. The proxy compares outputPackPower and packInputPower from fresh GET responses; a transition between 0 W and more than 0 W counts as one switch.",
+    "Reasons": "Cumulative device POST transport attempts grouped by Home Assistant call, automatic repeat, standby, or wake.",
+    "Identical payloads by reason": "Cumulative attempts with the same JSON payload as the preceding device POST transport attempt, grouped by reason.",
+    "Outcomes": "Cumulative device POST results grouped by HTTP result, timeout, transport failure, or cancellation.",
+    "Latest result": "Reason and outcome from the last recorded device POST result.",
     "Incoming GET depth": "Number of incoming Home Assistant GET requests currently waiting in RequestQueue.",
     "Incoming POST depth": "Number of incoming Home Assistant POST requests currently waiting in RequestQueue.",
     "GET batches": "Lifetime count of report worker cycles that answered at least one queued GET request.",
