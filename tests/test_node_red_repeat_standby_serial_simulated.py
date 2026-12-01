@@ -354,6 +354,13 @@ def test_smart_mode_one_post_can_schedule_standby_for_passive_device() -> None:
 
 def test_serial_retry_populates_missing_serial_numbers() -> None:
     proxy = ZendureProxy.__new__(ZendureProxy)
+    proxy._cfg = Config(device_ips=["ip1", "ip2"])
+    proxy._metrics = _FakeMetrics()
+
+    async def publish(_response):
+        pass
+
+    proxy._publish_report_sensors = publish
     proxy._clients = [
         FakeDeviceClient(device_response(1, "SN1")),
         FakeDeviceClient(device_response(2, "SN2")),
@@ -369,7 +376,7 @@ def test_serial_retry_populates_missing_serial_numbers() -> None:
     assert [device.sn for device in proxy._state.devices] == ["SN1", "SN2"]
 
 
-def test_report_request_retries_missing_serials_before_returning_503() -> None:
+def test_report_request_returns_504_when_no_cached_report_can_cover_ha_timeout() -> None:
     proxy = ZendureProxy.__new__(ZendureProxy)
     client = FakeDeviceClient(None)
     proxy._cfg = Config(device_ips=["ip1"], ha_get_response_timeout=0.01)
@@ -732,6 +739,9 @@ class _FakeMetrics:
         _status: int,
         _timeout: bool,
     ) -> None:
+        return None
+
+    def record_incoming_get_outcome(self, _outcome: str) -> None:
         return None
 
     def record_incoming_get_rate_limited_cache(self) -> None:

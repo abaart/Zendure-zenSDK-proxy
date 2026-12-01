@@ -9,12 +9,15 @@ from __future__ import annotations
 
 import asyncio
 import math
+import time
 from typing import Any, Callable, Optional
 
 from zendure_proxy_anti_pingpong import maximum_control_power_watts
 from zendure_proxy_config import Config
 from zendure_proxy_device_client import DeviceClient
 from zendure_proxy_health import (
+    cache_is_usable,
+    device_cache_is_usable,
     eligible_device_indices,
     record_get_results,
     response_with_proxy_health,
@@ -23,61 +26,162 @@ from zendure_proxy_power import PROXY_VERSION, epoch, now
 from zendure_proxy_state import ProxyState
 
 
+# Completion stamps stay attached to the request even when a later round
+# collects the reply.
+DeviceReport = tuple[Optional[dict], float, float, float]
+
+
+class UpstreamReportUnavailable(RuntimeError):
+    """The devices did not provide a usable report."""
+
+
+class UpstreamReportPending(UpstreamReportUnavailable):
+    """The report deadline passed without a usable device sample."""
+
+
+async def _fetch_device_report(client: DeviceClient, logger: Callable) -> DeviceReport:
+    started = now()
+    try:
+        data = await client.get()
+    except Exception as exc:
+        logger(f"Device GET failed: {exc}", level="WARNING")
+        data = None
+    return data, started, now(), time.time()
+
+
 async def execute_get(
     clients: list[DeviceClient],
     state: ProxyState,
     cfg: Config,
     logger: Callable,
     metrics=None,
+    *,
+    pending: dict[int, asyncio.Task[DeviceReport]] | None = None,
 ) -> dict:
-    """
-    Query /properties/report on every device in parallel (each serialised by
-    its own lock), update ProxyState, and return the combined response dict.
+    """Collect a bounded report and leave slow device requests available to later rounds."""
+    requests = {} if pending is None else pending
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + cfg.ha_get_response_timeout
+    started_slots = set()
+    wait_for = []
+    for idx, client in enumerate(clients):
+        existing = requests.get(idx)
+        if existing is not None and existing.done():
+            data, _, completed, _ = existing.result()
+            if data is not None and now() - completed > cfg.get_cache_max_age:
+                requests.pop(idx)
+        if idx not in requests:
+            task = asyncio.create_task(_fetch_device_report(client, logger))
+            requests[idx] = task
+            wait_for.append(task)
+            started_slots.add(idx)
 
-    If any device fails to respond the last cached response is returned so HA
-    never receives an error.
-    """
-    get_started_ts = now()
-    results: list[Optional[dict]] = await asyncio.gather(*[c.get() for c in clients])
-    response_ts = now()
-    record_get_results(
-        state, cfg, results, current_ts=response_ts, get_started_ts=get_started_ts
-    )
-    _record_relay_measurements(results, metrics)
+    try:
+        if wait_for:
+            state.last_upstream_get_ts = now()
+            # Leave half the HA deadline for queueing and response overhead.
+            await asyncio.wait(wait_for, timeout=cfg.ha_get_response_timeout / 2)
+        reports = {}
 
-    for i, result in enumerate(results):
-        if result is None and i < len(state.counter_missing):
-            state.counter_missing[i] += 1
-
-    if any(result is None for result in results):
-        logger(
-            "One or more devices did not respond; using per-device cache where possible",
-            level="WARNING",
-        )
-        _record_last_known_fallbacks(results, state, metrics)
-    if not any(result is not None for result in results):
-        if state.last_get_response:
-            return response_with_proxy_health(
-                state.last_get_response,
-                state,
-                cfg,
-                served_from_cache=True,
-                reason="upstream_partial",
-                refresh_in_progress=False,
-                current_ts=response_ts,
+        def collect_finished() -> bool:
+            for idx, task in tuple(requests.items()):
+                if task.done():
+                    reports[idx] = requests.pop(idx).result()
+            ts = now()
+            return any(
+                data is not None and (
+                    idx in started_slots or ts - completed <= cfg.get_cache_max_age
+                )
+                for idx, (data, _, completed, _) in reports.items()
             )
-        raise RuntimeError("Devices unreachable and no cached response available")
 
-    for i, data in enumerate(results):
-        if data is not None:
-            _update_device_state(i, data, state)
-    _recalculate_aggregate_device_limits(state, cfg, current_ts=response_ts)
+        has_fresh = collect_finished()
+        # A cold start or an expired cache cannot return an early partial
+        # report. Allow slow slots the remaining HA budget for the first sample.
+        while requests and not has_fresh and not cache_is_usable(state, cfg):
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                break
+            await asyncio.wait(
+                requests.values(), timeout=remaining, return_when=asyncio.FIRST_COMPLETED,
+            )
+            has_fresh = collect_finished()
 
-    reason = "upstream_partial" if any(result is None for result in results) else "fresh"
-    state.latest_get_ts = response_ts
-    response = build_combined_response(results, state, cfg, reason=reason)
-    state.last_get_response = response
-    return response
+        response_ts = now()
+        results = [
+            report[0] if (report := reports.get(idx)) and (
+                idx in started_slots or response_ts - report[2] <= cfg.get_cache_max_age
+            ) else None
+            for idx in range(len(clients))
+        ]
+        record_get_results(
+            state, cfg, results, current_ts=response_ts,
+            samples={idx: report[1:] for idx, report in reports.items()},
+            pending_slots=set(requests),
+        )
+        _record_relay_measurements(results, metrics)
+
+        for idx, result in enumerate(results):
+            if result is None and idx not in requests and idx < len(state.counter_missing):
+                state.counter_missing[idx] += 1
+        _record_last_known_fallbacks(results, state, cfg, response_ts, metrics)
+
+        if not any(result is not None for result in results):
+            reason = "upstream_pending" if requests else "upstream_partial"
+            cached = cached_get_response(
+                state, cfg, reason=reason, current_ts=response_ts,
+                refresh_in_progress=bool(requests), pending_slots=set(requests),
+            )
+            if cached is not None:
+                return cached
+            if requests:
+                raise UpstreamReportPending("No usable GET response before the upstream report deadline")
+            raise UpstreamReportUnavailable("Devices unreachable and no cached response available")
+
+        for idx, data in enumerate(results):
+            if data is not None:
+                _update_device_state(idx, data, state)
+        _recalculate_aggregate_device_limits(state, cfg, current_ts=response_ts)
+
+        reason = "upstream_partial" if any(result is None for result in results) else "fresh"
+        state.latest_get_ts = max(
+            reports[idx][2] for idx, result in enumerate(results) if result is not None
+        )
+        response = build_combined_response(
+            results, state, cfg, reason=reason, current_ts=response_ts,
+            pending_slots=set(requests),
+        )
+        state.last_get_response = response
+        return response
+    finally:
+        if pending is None and requests:
+            for task in requests.values():
+                task.cancel()
+            await asyncio.gather(*requests.values(), return_exceptions=True)
+
+
+def cached_get_response(
+    state: ProxyState,
+    cfg: Config,
+    *,
+    reason: str,
+    refresh_in_progress: bool = False,
+    pending_slots: set[int] | None = None,
+    current_ts: float | None = None,
+) -> dict | None:
+    ts = now() if current_ts is None else current_ts
+    if not cache_is_usable(state, cfg, current_ts=ts):
+        return None
+    response = state.last_get_response or {}
+    if any(
+        dev.last_response and not device_cache_is_usable(dev, cfg, current_ts=ts)
+        for dev in state.devices
+    ):
+        response = build_combined_response([], state, cfg, reason=reason, current_ts=ts)
+    return response_with_proxy_health(
+        response, state, cfg, served_from_cache=True, reason=reason,
+        refresh_in_progress=refresh_in_progress, current_ts=ts, pending_slots=pending_slots,
+    )
 
 
 # ── State update ───────────────────────────────────────────────────────────────
@@ -117,7 +221,7 @@ def _record_relay_measurements(results: list[Optional[dict]], metrics) -> None:
 
 
 def _record_last_known_fallbacks(
-    results: list[Optional[dict]], state: ProxyState, metrics
+    results: list[Optional[dict]], state: ProxyState, cfg: Config, current_ts: float, metrics
 ) -> None:
     recorder = getattr(metrics, "record_device_get_last_known_fallback", None)
     if recorder is None:
@@ -125,7 +229,9 @@ def _record_last_known_fallbacks(
     for idx, data in enumerate(results):
         if data is not None:
             continue
-        if idx < len(state.devices) and state.devices[idx].last_response:
+        if idx < len(state.devices) and device_cache_is_usable(
+            state.devices[idx], cfg, current_ts=current_ts
+        ):
             recorder(idx)
 
 
@@ -169,6 +275,8 @@ def build_combined_response(
     cfg: Config,
     *,
     reason: str = "fresh",
+    current_ts: float | None = None,
+    pending_slots: set[int] | None = None,
 ) -> dict:
     """
     Merge N device responses into a single JSON object that looks like one
@@ -176,9 +284,15 @@ def build_combined_response(
     """
     slot_count = state.device_count
     devs = state.devices
-    current_ts = now()
-    included = eligible_device_indices(state, cfg, current_ts=current_ts)
-    sources = [_slot_response(i, results, state) for i in range(slot_count)]
+    current_ts = now() if current_ts is None else current_ts
+    included = [
+        idx for idx in eligible_device_indices(state, cfg, current_ts=current_ts)
+        if (idx < len(results) and results[idx] is not None)
+        or device_cache_is_usable(devs[idx], cfg, current_ts=current_ts)
+    ]
+    sources = [
+        _slot_response(i, results, state, cfg, current_ts) for i in range(slot_count)
+    ]
 
     def _prop(i: int, key: str, default: Any = 0) -> Any:
         return sources[i].get("properties", {}).get(key, default)
@@ -221,7 +335,8 @@ def build_combined_response(
     active_included = [idx for idx in state.devices_active_idx if idx in included]
     ac_modes = [_prop(i, "acMode") for i in active_included]
     props["acMode"] = ac_modes[0] if ac_modes else 0
-    state.ac_mode_inconsistent = len(set(ac_modes)) > 1
+    if any(result is not None for result in results):
+        state.ac_mode_inconsistent = len(set(ac_modes)) > 1
 
     # ── inputLimit / outputLimit: sum with command-correction ──────────────────
     input_raw = _sum("inputLimit")
@@ -532,15 +647,19 @@ def build_combined_response(
         cfg,
         served_from_cache=False,
         reason=reason,
-        refresh_in_progress=False,
+        refresh_in_progress=bool(pending_slots),
         current_ts=current_ts,
+        fresh_slots={idx for idx, result in enumerate(results) if result is not None},
+        pending_slots=pending_slots,
     )
 
 
-def _slot_response(idx: int, results: list[Optional[dict]], state: ProxyState) -> dict:
+def _slot_response(
+    idx: int, results: list[Optional[dict]], state: ProxyState, cfg: Config, current_ts: float
+) -> dict:
     if idx < len(results) and results[idx] is not None:
         return results[idx] or {}
-    if idx < len(state.devices) and state.devices[idx].last_response:
+    if device_cache_is_usable(state.devices[idx], cfg, current_ts=current_ts):
         return state.devices[idx].last_response or {}
     dev = state.devices[idx]
     return {

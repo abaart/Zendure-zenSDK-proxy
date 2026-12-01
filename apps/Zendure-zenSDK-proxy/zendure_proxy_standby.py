@@ -6,6 +6,7 @@ a configurable delay, and wake them again when they become active.
 from __future__ import annotations
 
 import asyncio
+from contextlib import nullcontext
 from typing import TYPE_CHECKING, Callable
 
 from zendure_proxy_health import (
@@ -100,10 +101,12 @@ async def _delayed_standby(
     """Wait *delay* seconds then send smartMode=0 to put the device to sleep."""
     try:
         await asyncio.sleep(delay)
-        dev = state.devices[idx]
-        if cfg is not None and not _standby_allowed(idx, state, cfg):
-            return
-        if idx not in state.devices_active_idx:
+        async with state.standby_write_lock or nullcontext():
+            dev = state.devices[idx]
+            if idx in state.devices_active_idx:
+                return
+            if cfg is not None and not _standby_allowed(idx, state, cfg):
+                return
             zero_ts = dev.latest_power_cmd_zero_ts
             if cfg is not None and zero_ts > 0 and now() - zero_ts < cfg.standby_timer:
                 return
@@ -126,6 +129,10 @@ async def _delayed_standby(
                 record_post_results(state, cfg, [(idx, response)])
             if post_response_failed(response):
                 return
+            dev.smart_mode = 0
+            dev.standby_device = True
+            if zero_ts > 0:
+                state.standby_last_sent_by_sn[sent_key] = zero_ts
             close_post_connection = getattr(
                 clients[idx], "close_post_connection", None
             )
@@ -136,17 +143,13 @@ async def _delayed_standby(
             )
             if close_get_connection is not None:
                 await close_get_connection()
-            dev.smart_mode = 0
-            dev.standby_device = True
-            if zero_ts > 0:
-                state.standby_last_sent_by_sn[sent_key] = zero_ts
             logger(f"Device {idx+1} put into standby (smartMode=0)")
     except asyncio.CancelledError:
         pass
     except Exception as exc:
         logger(f"Standby task error for device {idx+1}: {exc}", level="WARNING")
     finally:
-        if idx < len(state.devices):
+        if idx < len(state.devices) and state.devices[idx].standby_task is asyncio.current_task():
             state.devices[idx].standby_task = None
 
 

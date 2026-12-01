@@ -107,13 +107,20 @@ def record_get_results(
     *,
     current_ts: float | None = None,
     get_started_ts: float | None = None,
+    samples: dict[int, tuple[float, float, float]] | None = None,
+    pending_slots: set[int] | None = None,
 ) -> None:
     ts = now() if current_ts is None else current_ts
     refresh_device_health(state, cfg, current_ts=ts)
     for idx, dev in enumerate(state.devices):
+        if idx in (pending_slots or ()):
+            continue
         result = results[idx] if idx < len(results) else None
+        started_ts, completed_ts, completed_epoch = (samples or {}).get(
+            idx, (ts if get_started_ts is None else get_started_ts, ts, None)
+        )
         if state.latest_power_cmd * dev.latest_power_cmd > 0:
-            _record_power_shortfall(dev, result, ts if get_started_ts is None else get_started_ts)
+            _record_power_shortfall(dev, result, started_ts)
         else:
             dev.power_shortfall_since_ts = None
             dev.power_recovery_since_ts = None
@@ -128,8 +135,8 @@ def record_get_results(
 
         if dev.excluded_since_ts > 0 and dev.recovery_started_ts <= 0:
             dev.recovery_started_ts = ts
-        dev.last_successful_get_ts = ts
-        dev.last_successful_get_epoch = time.time()
+        dev.last_successful_get_ts = completed_ts
+        dev.last_successful_get_epoch = time.time() if completed_epoch is None else completed_epoch
         dev.last_get_error = ""
         if result.get("sn"):
             dev.sn = result["sn"]
@@ -277,6 +284,11 @@ def health_summary(
             str(idx + 1): dev.last_successful_get_epoch or None
             for idx, dev in enumerate(state.devices[:state.device_count])
         },
+        "lastSuccessfulGetAgeSecondsBySlot": {
+            str(idx + 1): round(ts - dev.last_successful_get_ts, 3)
+            if dev.last_successful_get_ts > 0 else None
+            for idx, dev in enumerate(state.devices[:state.device_count])
+        },
         "healthyCount": healthy_count,
         "unhealthyCount": len(unhealthy),
         "excludedCount": len(excluded),
@@ -300,6 +312,8 @@ def response_with_proxy_health(
     reason: str,
     refresh_in_progress: bool,
     current_ts: float | None = None,
+    fresh_slots: set[int] | None = None,
+    pending_slots: set[int] | None = None,
 ) -> dict:
     ts = now() if current_ts is None else current_ts
     result = copy.deepcopy(response)
@@ -309,16 +323,44 @@ def response_with_proxy_health(
         if state.latest_get_ts > 0
         else None
     )
+    previous_pending = (
+        response.get("proxyHealth", {}).get("pendingGetSlots", []) if refresh_in_progress else []
+    )
+    stale_slots = set()
+    device_report_states = {}
+    for idx, dev in enumerate(state.devices[:state.device_count]):
+        if idx in (fresh_slots or ()):
+            report_state = "fresh"
+        elif device_cache_is_usable(dev, cfg, current_ts=ts):
+            report_state = "cached"
+        else:
+            report_state = "unavailable"
+            if dev.last_response or fresh_slots is not None:
+                stale_slots.add(idx + 1)
+        device_report_states[str(idx + 1)] = report_state
     result["proxyHealth"] = {
         "servedFromCache": served_from_cache,
         "reason": reason,
         "cacheAgeSeconds": round(cache_age, 3) if cache_age is not None else None,
         "cacheMaxAgeSeconds": cfg.get_cache_max_age,
         "refreshInProgress": refresh_in_progress,
+        "deviceReportStateBySlot": device_report_states,
+        "pendingGetSlots": (
+            sorted(idx + 1 for idx in pending_slots) if pending_slots is not None
+            else previous_pending
+        ),
         **summary,
     }
-    _mark_unavailable_slots(result, summary)
+    _mark_unavailable_slots(result, summary, stale_slots)
     return result
+
+
+def device_cache_is_usable(dev: DeviceState, cfg: Config, *, current_ts: float) -> bool:
+    return (
+        dev.last_response is not None
+        and dev.last_successful_get_ts > 0
+        and current_ts - dev.last_successful_get_ts <= cfg.get_cache_max_age
+    )
 
 
 def cache_is_usable(
@@ -365,7 +407,9 @@ def _device_item(idx: int, dev, cfg: Config, ts: float) -> dict[str, Any]:
     }
 
 
-def _mark_unavailable_slots(response: dict, summary: dict[str, Any]) -> None:
+def _mark_unavailable_slots(
+    response: dict, summary: dict[str, Any], stale_slots: set[int]
+) -> None:
     props = response.setdefault("properties", {})
     unavailable_slots = {
         item["slot"]
@@ -375,7 +419,7 @@ def _mark_unavailable_slots(response: dict, summary: dict[str, Any]) -> None:
             + summary.get("deadDevices", [])
         )
     }
-    for slot in unavailable_slots:
+    for slot in unavailable_slots | stale_slots:
         suffix = f"_{slot}"
         for key in DYNAMIC_SLOT_KEYS:
             props[f"{key}{suffix}"] = "unavailable"

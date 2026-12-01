@@ -28,7 +28,13 @@ import appdaemon.plugins.hass.hassapi as hass
 
 from zendure_proxy_config import Config, load_config
 from zendure_proxy_device_client import DeviceClient
-from zendure_proxy_get_handler import execute_get
+from zendure_proxy_get_handler import (
+    UpstreamReportPending,
+    UpstreamReportUnavailable,
+    build_combined_response,
+    cached_get_response,
+    execute_get,
+)
 from zendure_proxy_ha_sensors import build_proxy_ha_sensors
 from zendure_proxy_anti_pingpong import (
     activation_mode,
@@ -37,9 +43,7 @@ from zendure_proxy_anti_pingpong import (
     smart_sample_grid_power,
 )
 from zendure_proxy_health import (
-    cache_is_usable,
     eligible_device_indices,
-    response_with_proxy_health,
 )
 from zendure_proxy_logging import ProxyFileLogger, render_log_dashboard
 from zendure_proxy_metrics import MetricsRegistry, render_metrics_dashboard
@@ -68,6 +72,7 @@ class ZendureProxy(hass.Hass):
         self._proxy_ha_sensor_refresh_in_progress = False
         self._sensor_publications = SensorPublications()
         self._sensor_publish_lock = asyncio.Lock()
+        self._report_publish_lock = asyncio.Lock()
         self._mqtt_discovery_configs = {}
         self._mqtt_published_entities = set()
         self._mqtt_connected = None
@@ -126,7 +131,7 @@ class ZendureProxy(hass.Hass):
 
         self._processor_task = asyncio.ensure_future(self._processor())
         if not self._cfg.proxy_ha_sensors_enabled:
-            asyncio.ensure_future(self._init_serial_numbers())
+            self._serial_init_task = asyncio.create_task(self._init_serial_numbers())
 
         self._report_endpoint_handle = await self._resolve_appdaemon_result(self.register_endpoint(
             self._api_report, "zendure_proxy_report"
@@ -197,7 +202,7 @@ class ZendureProxy(hass.Hass):
             for warning in self._cfg.config_warnings:
                 self._proxy_log(f"Configuration warning: {warning}", level="WARNING")
             self._proxy_log(
-                f"Zendure proxy v{PROXY_VERSION} started | "
+                f"Zendure proxy {PROXY_VERSION} started | "
                 f"port={self._cfg.server_port} | "
                 "api_endpoints=['zendure_proxy_report', 'zendure_proxy_write', "
                 "'zendure_proxy'] | "
@@ -242,6 +247,10 @@ class ZendureProxy(hass.Hass):
             await self.deregister_endpoint(self._gielz_endpoint_handle)
         if hasattr(self, "_runner"):
             await self._runner.cleanup()
+        serial_task = getattr(self, "_serial_init_task", None)
+        if serial_task is not None:
+            serial_task.cancel()
+            await asyncio.gather(serial_task, return_exceptions=True)
         if hasattr(self, "_processor_task"):
             self._processor_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -680,38 +689,91 @@ class ZendureProxy(hass.Hass):
             return
 
         self._proxy_ha_sensor_refresh_in_progress = True
+        try:
+            await self._get_report()
+            if self._report_publish_task is not None:
+                await asyncio.shield(self._report_publish_task)
+            await self._standby_check()
+        except Exception as exc:
+            self._proxy_log(f"Proxy sensor refresh failed: error={exc}", level="WARNING")
+        finally:
+            self._proxy_ha_sensor_refresh_in_progress = False
+
+    async def _get_report(self) -> dict:
+        task = getattr(self, "_report_task", None)
+        if task is None or task.done():
+            self._report_task = task = asyncio.create_task(self._run_report_round())
+        return await asyncio.shield(task)
+
+    async def _run_report_round(self) -> dict:
+        if not hasattr(self, "_device_report_tasks"):
+            self._device_report_tasks = {}
         self._state.get_refresh_in_progress = True
-        self._state.last_upstream_get_ts = now()
         try:
             response = await execute_get(
-                self._clients,
-                self._state,
-                self._cfg,
-                self._proxy_log,
-                metrics=self._metrics,
+                self._clients, self._state, self._cfg, self._proxy_log,
+                metrics=self._metrics, pending=self._device_report_tasks,
             )
             self._mark_passive_zero_timestamps()
-            await self._standby_check()
-            await self._publish_report_sensors(response)
-        except Exception as exc:
-            self._proxy_log(
-                f"Proxy sensor refresh failed: error={exc}",
-                level="WARNING",
-            )
+            self._queue_report_publication(response)
+            return response
+        except UpstreamReportUnavailable:
+            self._queue_report_publication(self._unavailable_report())
+            raise
         finally:
-            self._state.get_refresh_in_progress = False
-            self._proxy_ha_sensor_refresh_in_progress = False
+            self._state.get_refresh_in_progress = any(
+                not task.done() for task in self._device_report_tasks.values()
+            )
+
+    def _queue_report_publication(self, response: dict) -> None:
+        self._pending_report_publication = response
+        task = getattr(self, "_report_publish_task", None)
+        if task is None or task.done():
+            self._report_publish_task = asyncio.create_task(self._publish_latest_report())
+
+    def _pending_device_slots(self) -> set[int]:
+        return {
+            idx for idx, task in getattr(self, "_device_report_tasks", {}).items()
+            if not task.done()
+        }
+
+    def _unavailable_report(self) -> dict:
+        return build_combined_response(
+            [], self._state, self._cfg, reason="unavailable",
+            pending_slots=self._pending_device_slots(),
+        )
+
+    async def _publish_latest_report(self) -> None:
+        self._ensure_publication_state()
+        while self._pending_report_publication is not None:
+            async with self._report_publish_lock:
+                response = self._pending_report_publication
+                self._pending_report_publication = None
+                try:
+                    pending_slots = self._pending_device_slots()
+                    usable = cached_get_response(
+                        self._state, self._cfg, reason=response["proxyHealth"]["reason"],
+                        refresh_in_progress=bool(pending_slots), pending_slots=pending_slots,
+                    )
+                    if usable is None:
+                        response = self._unavailable_report()
+                    elif usable["properties"] != response["properties"]:
+                        response = usable
+                    await self._publish_report_sensors(response)
+                except Exception as exc:
+                    self._proxy_log(f"Proxy report publication failed: {exc}", level="WARNING")
 
     async def _publish_sensor_heartbeats(self, _kwargs=None) -> None:
         self._ensure_publication_state()
         if self._cfg.proxy_ha_sensors_enabled and self._state.last_get_response:
-            response = response_with_proxy_health(
-                self._state.last_get_response, self._state, self._cfg,
-                served_from_cache=True, reason="publication_heartbeat",
-                refresh_in_progress=self._state.get_refresh_in_progress,
-            )
-            await self._publish_health_transition_sensors(response)
-            await self._publish_proxy_ha_sensors(response, heartbeat_lead_seconds=60)
+            async with self._report_publish_lock:
+                pending_slots = self._pending_device_slots()
+                response = cached_get_response(
+                    self._state, self._cfg, reason="publication_heartbeat",
+                    refresh_in_progress=bool(pending_slots), pending_slots=pending_slots,
+                ) or self._unavailable_report()
+                await self._publish_health_transition_sensors(response)
+                await self._publish_proxy_ha_sensors(response, heartbeat_lead_seconds=60)
         if self._cfg.metrics_enabled and self._cfg.metrics_ha_sensors_enabled:
             async with self._sensor_publish_lock:
                 await self._publish_metrics_sensor_values(heartbeat_lead_seconds=60)
@@ -739,6 +801,8 @@ class ZendureProxy(hass.Hass):
         if not hasattr(self, "_sensor_publications"):
             self._sensor_publications = SensorPublications()
             self._sensor_publish_lock = asyncio.Lock()
+        if not hasattr(self, "_report_publish_lock"):
+            self._report_publish_lock = asyncio.Lock()
         if not hasattr(self, "_mqtt_discovery_configs"):
             self._mqtt_discovery_configs = {}
             self._mqtt_published_entities = set()
@@ -1157,6 +1221,7 @@ class ZendureProxy(hass.Hass):
             if not self._cfg.device_ips:
                 status = 503
                 self._state.counter_config_drop += 1
+                self._metrics.record_incoming_get_outcome("no_usable_response")
                 return {"error": "No devices configured"}, status
 
             self._state.last_ha_get_ts = request_ts
@@ -1164,70 +1229,64 @@ class ZendureProxy(hass.Hass):
                 self._state.last_upstream_get_ts > 0
                 and request_ts - self._state.last_upstream_get_ts
                 <= self._cfg.get_rate_limit_window
-                and cache_is_usable(self._state, self._cfg, current_ts=request_ts)
-            ):
-                self._metrics.record_incoming_get_rate_limited_cache()
-                status = 200
-                data = response_with_proxy_health(
-                    self._state.last_get_response or {},
-                    self._state,
-                    self._cfg,
-                    served_from_cache=True,
-                    reason="rate_limited",
-                    refresh_in_progress=self._state.get_refresh_in_progress,
-                    current_ts=request_ts,
+                and (
+                    getattr(self, "_report_task", None) is None
+                    or self._report_task.done()
                 )
-                await self._publish_report_sensors(data)
-                self._debug_capture_payload("GET", "To Home Assistant", data)
-                return data, status
+            ):
+                cached = cached_get_response(
+                    self._state, self._cfg, reason="rate_limited",
+                    refresh_in_progress=self._state.get_refresh_in_progress,
+                    current_ts=request_ts, pending_slots=self._pending_device_slots(),
+                )
+                if cached is not None:
+                    self._metrics.record_incoming_get_rate_limited_cache()
+                    status = 200
+                    self._debug_capture_payload("GET", "To Home Assistant", cached)
+                    return cached, status
 
             fut = await self._queue.enqueue_get()
             await self._record_incoming_depths()
             try:
-                data = await asyncio.wait_for(
-                    fut, timeout=self._cfg.ha_get_response_timeout
-                )
+                data = await asyncio.wait_for(fut, timeout=self._cfg.ha_get_response_timeout)
+                health = data.get("proxyHealth", {})
+                if (
+                    health.get("reason") == "upstream_partial"
+                    and not health.get("servedFromCache")
+                ):
+                    self._metrics.record_incoming_get_outcome("partial_fresh")
                 self._state.counter_get_replies += 1
                 status = 200
-                self._mark_passive_zero_timestamps()
-                await self._standby_check()
-                await self._publish_report_sensors(data)
                 self._debug_capture_payload("GET", "To Home Assistant", data)
                 return data, status
             except asyncio.TimeoutError:
                 timeout = True
                 self._state.counter_get_timeouts += 1
-                if cache_is_usable(self._state, self._cfg, current_ts=now()):
+                cached = cached_get_response(
+                    self._state, self._cfg, reason="ha_get_timeout",
+                    refresh_in_progress=True,
+                )
+                if cached is not None:
+                    self._metrics.record_incoming_get_outcome("timeout_cache")
                     status = 200
-                    data = response_with_proxy_health(
-                        self._state.last_get_response or {},
-                        self._state,
-                        self._cfg,
-                        served_from_cache=True,
-                        reason="ha_get_timeout",
-                        refresh_in_progress=True,
-                        current_ts=now(),
-                    )
-                    await self._publish_report_sensors(data)
-                    self._debug_capture_payload("GET", "To Home Assistant", data)
-                    return data, status
+                    self._debug_capture_payload("GET", "To Home Assistant", cached)
+                    return cached, status
+                self._metrics.record_incoming_get_outcome("no_usable_response")
                 status = 504
                 return {"error": "Cached GET response expired"}, status
+            except UpstreamReportPending as exc:
+                self._metrics.record_incoming_get_outcome("no_usable_response")
+                status = 504
+                return {"error": str(exc)}, status
             except Exception as exc:
-                self._proxy_log(f"GET handler error: {exc}", level="ERROR")
-                if cache_is_usable(self._state, self._cfg, current_ts=now()):
+                cached = cached_get_response(
+                    self._state, self._cfg, reason="upstream_partial",
+                    refresh_in_progress=self._state.get_refresh_in_progress,
+                )
+                if cached is not None:
                     status = 200
-                    data = response_with_proxy_health(
-                        self._state.last_get_response or {},
-                        self._state,
-                        self._cfg,
-                        served_from_cache=True,
-                        reason="upstream_partial",
-                        refresh_in_progress=self._state.get_refresh_in_progress,
-                        current_ts=now(),
-                    )
-                    await self._publish_report_sensors(data)
-                    return data, status
+                    return cached, status
+                self._metrics.record_incoming_get_outcome("no_usable_response")
                 status = 502
                 return {"error": str(exc)}, status
         finally:
@@ -1244,6 +1303,12 @@ class ZendureProxy(hass.Hass):
         self._debug_capture_payload("POST", "From Home Assistant", payload)
 
         try:
+            if not isinstance(payload, dict) or (
+                payload.get("properties") is not None
+                and not isinstance(payload["properties"], dict)
+            ):
+                status = 400
+                return {"error": "Expected a JSON object with object-valued properties"}, status
             if not self._cfg.device_ips:
                 status = 200
                 return {"ack": "pong"}, status
@@ -1287,178 +1352,167 @@ class ZendureProxy(hass.Hass):
     async def _standby_check(self, _kwargs=None) -> None:
         if self._state.device_count < 2:
             return
-        await manage_standby(
-            self._state,
-            self._clients,
-            self._state.ac_mode,
-            [0] * self._state.device_count,
-            self._cfg,
-            self._proxy_log,
-        )
+        lock = getattr(self, "_post_lock", None)
+        if lock is None:
+            lock = self._post_lock = asyncio.Lock()
+        async with lock:
+            await manage_standby(
+                self._state, self._clients, self._state.ac_mode,
+                [0] * self._state.device_count, self._cfg, self._proxy_log,
+            )
 
     # ── Queue processor ────────────────────────────────────────────────────────
 
     async def _processor(self) -> None:
-        """
-        Main worker loop.
+        """Run GET collection independently of serialized POST commands."""
+        if not hasattr(self, "_post_lock"):
+            self._post_lock = asyncio.Lock()
+        self._state.standby_write_lock = self._post_lock
+        workers = [
+            asyncio.create_task(self._process_report_queue()),
+            asyncio.create_task(self._process_write_queue()),
+        ]
+        try:
+            await asyncio.gather(*workers)
+        except asyncio.CancelledError:
+            pass
+        finally:
+            for worker in workers:
+                worker.cancel()
+            await asyncio.gather(*workers, return_exceptions=True)
+            tasks = [
+                task for name in ("_report_task", "_report_publish_task", "_repeat_task")
+                if (task := getattr(self, name, None)) is not None
+            ]
+            tasks.extend(getattr(self, "_device_report_tasks", {}).values())
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            await self._queue.cancel_pending()
 
-        Each iteration:
-          1. Wait for a queued request, or poll devices during a held power command.
-          2. Execute one real GET → resolve all coalesced GET futures.
-          3. Execute deduplicated POSTs → resolve each future; skipped ones
-             get an immediate {"ack":"pong"}.
-          4. Re-run the last power POST when a fixed setpoint is confirmed,
-             the measured shortfall changes, or manual-mode SoC balancing is due.
-        """
+    async def _process_report_queue(self) -> None:
         while True:
             try:
-                poll_power_report = False
-                if (
+                if self._state.device_count > 1:
+                    gets = await asyncio.wait_for(
+                        self._queue.drain_gets(), timeout=POWER_REPORT_POLL_SECONDS
+                    )
+                else:
+                    gets = await self._queue.drain_gets()
+            except asyncio.TimeoutError:
+                if not (
                     self._state.device_count > 1
                     and self._state.latest_power_cmd
                     and self._state.last_post_payload is not None
                 ):
-                    try:
-                        gets, posts = await asyncio.wait_for(
-                            self._queue.drain(), timeout=POWER_REPORT_POLL_SECONDS
-                        )
-                    except asyncio.TimeoutError:
-                        gets, posts = [], []
-                        poll_power_report = True
-                else:
-                    gets, posts = await self._queue.drain()
-                await self._record_incoming_depths()
-                skipped_post_count = sum(len(skipped) for _, _, skipped in posts)
-                deduplicated_groups = sum(1 for _, _, skipped in posts if skipped)
-                self._metrics.record_queue_batch(
-                    get_count=len(gets),
-                    post_group_count=len(posts),
-                    coalesced_gets=max(0, len(gets) - 1),
-                    deduplicated_posts=skipped_post_count,
-                    deduplicated_groups=deduplicated_groups,
-                )
-                if len(gets) > 1:
-                    self._proxy_log(
-                        "Queue cleanup: coalesced "
-                        f"{len(gets)} queued GET requests into 1 upstream GET",
-                        level="WARNING",
-                    )
-                if skipped_post_count:
-                    self._proxy_log(
-                        "Queue cleanup: deduplicated "
-                        f"{skipped_post_count} queued POST requests",
-                        level="WARNING",
-                    )
-
-                get_response: Optional[dict] = None
-
-                if gets or poll_power_report:
-                    gets = [fut for fut in gets if not fut.done()]
-                    try:
-                        self._state.get_refresh_in_progress = True
-                        self._state.last_upstream_get_ts = now()
-                        get_response = await execute_get(
-                            self._clients,
-                            self._state,
-                            self._cfg,
-                            self._proxy_log,
-                            metrics=self._metrics,
-                        )
-                        self._state.get_refresh_in_progress = False
-                        self._mark_passive_zero_timestamps()
-                        await self._standby_check()
-                        await self._publish_report_sensors(get_response)
-                        for fut in gets:
-                            if not fut.done():
-                                fut.set_result(get_response)
-                        pending_gets = await self._queue.drain_gets_nowait()
-                        for fut in pending_gets:
-                            if not fut.done():
-                                fut.set_result(get_response)
-                    except Exception as exc:
-                        self._state.get_refresh_in_progress = False
-                        self._proxy_log(f"GET execution failed: {exc}", level="ERROR")
-                        cached = self._state.last_get_response
-                        for fut in gets:
-                            if not fut.done():
-                                if cached:
-                                    fut.set_result(
-                                        response_with_proxy_health(
-                                            cached,
-                                            self._state,
-                                            self._cfg,
-                                            served_from_cache=True,
-                                            reason="upstream_partial",
-                                            refresh_in_progress=False,
-                                            current_ts=now(),
-                                        )
-                                    )
-                                else:
-                                    fut.set_exception(exc)
-
-                for latest_payload, latest_fut, skipped_futs in posts:
-                    for fut in skipped_futs:
-                        if not fut.done():
-                            fut.set_result({"ack": "pong"})
-                    try:
-                        resp = await execute_post(
-                            latest_payload, self._clients, self._state,
-                            self._cfg, self._proxy_log,
-                        )
-                        if not latest_fut.done():
-                            latest_fut.set_result(resp)
-                    except Exception as exc:
-                        self._proxy_log(f"POST execution failed: {exc}", level="ERROR")
-                        if not latest_fut.done():
-                            latest_fut.set_result({"ack": "pong"})
-
-                if get_response is not None and not posts and not (await self._queue.depths())[1]:
-                    repeat_payload = power_control_repeat_payload(self._state, self._cfg, now())
-                    if repeat_payload is None and gets and should_repeat_last_power(self._state, self._cfg):
-                        repeat_payload = self._state.last_post_payload
-                    if repeat_payload is None:
-                        continue
-                    try:
-                        await execute_post(
-                            repeat_payload,
-                            self._clients, self._state, self._cfg, self._proxy_log,
-                            is_repeat=True,
-                        )
-                    except Exception as exc:
-                        self._proxy_log(f"Power command repeat failed: {exc}", level="WARNING")
-
+                    continue
+                gets = []
+            else:
+                if not gets:
+                    continue
+            await self._record_incoming_depths()
+            response = None
+            error = None
+            try:
+                response = await self._get_report()
             except asyncio.CancelledError:
-                break
+                for fut in gets:
+                    fut.cancel()
+                raise
             except Exception as exc:
-                self._proxy_log(f"Queue processor error: {exc}", level="ERROR")
-                await asyncio.sleep(1)
+                error = exc
 
-    # ── Startup helper ─────────────────────────────────────────────────────────
+            gets.extend(await self._queue.drain_gets_nowait())
+            await self._record_incoming_depths()
+            gets = [fut for fut in gets if not fut.done()]
+            self._metrics.record_queue_batch(
+                get_count=len(gets), post_group_count=0,
+                coalesced_gets=max(0, len(gets) - 1),
+                deduplicated_posts=0, deduplicated_groups=0,
+            )
+            if len(gets) > 1:
+                self._proxy_log(
+                    f"Queue cleanup: coalesced {len(gets)} queued GET requests into 1 upstream GET",
+                    level="WARNING",
+                )
+            for fut in gets:
+                if error is None:
+                    fut.set_result(response)
+                else:
+                    fut.set_exception(error)
+
+            if response is not None and not response.get("proxyHealth", {}).get("servedFromCache"):
+                task = getattr(self, "_repeat_task", None)
+                if (task is None or task.done()) and self._state.last_post_payload is not None:
+                    self._repeat_task = asyncio.create_task(self._repeat_power_after_get(bool(gets)))
+
+    async def _process_write_queue(self) -> None:
+        while True:
+            posts = await self._queue.drain_posts()
+            await self._record_incoming_depths()
+            skipped_count = sum(len(skipped) for _, _, skipped in posts)
+            self._metrics.record_queue_batch(
+                get_count=0, post_group_count=len(posts), coalesced_gets=0,
+                deduplicated_posts=skipped_count,
+                deduplicated_groups=sum(bool(skipped) for _, _, skipped in posts),
+            )
+            if skipped_count:
+                self._proxy_log(
+                    f"Queue cleanup: deduplicated {skipped_count} queued POST requests",
+                    level="WARNING",
+                )
+            try:
+                async with self._post_lock:
+                    for payload, latest_fut, skipped_futs in posts:
+                        for fut in skipped_futs:
+                            if not fut.done():
+                                fut.set_result({"ack": "pong"})
+                        if latest_fut.done():
+                            continue
+                        try:
+                            response = await execute_post(
+                                payload, self._clients, self._state, self._cfg, self._proxy_log,
+                            )
+                        except Exception as exc:
+                            self._proxy_log(f"POST execution failed: {exc}", level="ERROR")
+                            response = {"ack": "pong"}
+                        if not latest_fut.done():
+                            latest_fut.set_result(response)
+            finally:
+                for _, latest_fut, skipped_futs in posts:
+                    for fut in (*skipped_futs, latest_fut):
+                        if not fut.done():
+                            fut.cancel()
+
+    async def _repeat_power_after_get(self, had_get_requests: bool) -> None:
+        # A new command has priority. Compute the repeat under the same lock
+        # as explicit writes so a queued repeat cannot overwrite a newer write.
+        if self._post_lock.locked() or self._queue.has_pending_posts():
+            return
+        async with self._post_lock:
+            payload = power_control_repeat_payload(self._state, self._cfg, now())
+            if payload is None and had_get_requests and should_repeat_last_power(self._state, self._cfg):
+                payload = self._state.last_post_payload
+            if payload is not None:
+                try:
+                    await execute_post(
+                        payload, self._clients, self._state, self._cfg, self._proxy_log,
+                        is_repeat=True,
+                    )
+                except Exception as exc:
+                    self._proxy_log(f"Power command repeat failed: {exc}", level="WARNING")
 
     async def _init_serial_numbers(self) -> None:
-        """Fetch and store each device's serial number at startup."""
+        """Fetch serial numbers at startup using the shared report round."""
         await self._ensure_serial_numbers()
 
     async def _ensure_serial_numbers(self) -> bool:
-        """Retry missing serial numbers and return True when all serials exist."""
-        for i, client in enumerate(self._clients):
-            if i < len(self._state.devices) and self._state.devices[i].sn:
-                continue
+        if not all(dev.sn for dev in self._state.devices):
             try:
-                data = await client.get()
-                if data and "sn" in data:
-                    self._state.devices[i].sn = data["sn"]
-                    self._proxy_log(f"Device {i+1} SN: {data['sn']}")
-                else:
-                    self._proxy_log(
-                        f"Device {i+1}: could not fetch serial number",
-                        level="WARNING",
-                    )
+                await self._get_report()
             except Exception as exc:
-                self._proxy_log(
-                    f"Device {i+1} SN init error: {exc}", level="WARNING"
-                )
-        return all(d.sn for d in self._state.devices)
+                self._proxy_log(f"Device serial discovery failed: {exc}", level="WARNING")
+        return all(dev.sn for dev in self._state.devices)
 
 
 def _health_transition_states(response: dict) -> dict[int, str]:

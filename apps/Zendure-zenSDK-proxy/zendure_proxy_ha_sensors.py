@@ -21,6 +21,10 @@ def build_proxy_ha_sensors(response: dict, battery_order_raw: Any = None) -> Sen
     degraded_slots = _health_slots(health, "degradedDevices")
     dead_slots = _health_slots(health, "deadDevices")
     unavailable_slots = excluded_slots | recovering_slots | dead_slots
+    missing_reports = {
+        idx for idx in range(1, configured_count + 1)
+        if health.get("deviceReportStateBySlot", {}).get(str(idx)) == "unavailable"
+    }
     successful_gets = health.get("lastSuccessfulGetAtBySlot", {})
     sensors: SensorMap = {}
 
@@ -75,7 +79,7 @@ def build_proxy_ha_sensors(response: dict, battery_order_raw: Any = None) -> Sen
                 f"configuredInverseMaxPower_{idx}"
             ),
         )
-        slot_unavailable = idx in unavailable_slots
+        slot_unavailable = idx in unavailable_slots or idx in missing_reports
         rssi = props.get(f"rssi_{idx}")
         try:
             valid_rssi = -120 <= float(rssi) < 0

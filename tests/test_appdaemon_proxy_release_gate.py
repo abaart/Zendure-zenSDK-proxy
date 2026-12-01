@@ -858,7 +858,7 @@ class AppDaemonAsyncBoundaryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(queue.enqueue_get_calls, 0)
         self.assertEqual(data["proxyHealth"]["reason"], "rate_limited")
         self.assertTrue(data["proxyHealth"]["servedFromCache"])
-        self.assertEqual(published_reasons, ["rate_limited"])
+        self.assertEqual(published_reasons, [])
 
     async def test_rapid_report_requests_use_one_upstream_get_per_window(self) -> None:
         clock = _FakeClock(base=1000.0, step=0.1)
@@ -938,6 +938,209 @@ class AppDaemonAsyncBoundaryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(second_data["properties"]["sn_1"], "SN1")
         self.assertGreater(proxy._state.last_upstream_get_ts, 0)
         self.assertEqual(proxy._state.last_get_response["properties"]["sn_1"], "SN1")
+
+    async def test_hanging_get_shares_upstream_and_does_not_block_healthy_writes(self) -> None:
+        from zendure_proxy_queue import RequestQueue
+
+        slow_started = asyncio.Event()
+        slow_release = asyncio.Event()
+        publication_started = asyncio.Event()
+        publication_release = asyncio.Event()
+        healthy_written = asyncio.Event()
+
+        class SlowClient:
+            get_calls = 0
+
+            async def get(self):
+                self.get_calls += 1
+                slow_started.set()
+                await slow_release.wait()
+                return _device(1, "SN1", output_pack_power=71)
+
+            async def post(self, payload):
+                return {"ack": "pong"}
+
+        class HealthyClient:
+            get_calls = 0
+
+            async def get(self):
+                self.get_calls += 1
+                return _device(2, "SN2", output_pack_power=200 + self.get_calls)
+
+            async def post(self, payload):
+                if payload["properties"].get("gridOffMode") == 1:
+                    healthy_written.set()
+                return {"ack": "pong"}
+
+        proxy = ZendureProxy.__new__(ZendureProxy)
+        proxy._cfg = Config(
+            device_ips=["ip1", "ip2"], ha_get_response_timeout=0.2,
+            get_rate_limit_window=0,
+        )
+        proxy._state = ProxyState(
+            device_count=2, startup_ts=now(),
+            devices=[DeviceState(ip="ip1", sn="SN1"), DeviceState(ip="ip2", sn="SN2")],
+        )
+        slow = SlowClient()
+        healthy = HealthyClient()
+        proxy._clients = [slow, healthy]
+        proxy._queue = RequestQueue()
+        proxy._metrics = MetricsRegistry(2)
+        proxy._proxy_ha_sensor_refresh_in_progress = False
+        proxy._proxy_log = lambda *args, **kwargs: None
+        proxy._debug_capture_payload = lambda *args, **kwargs: None
+        proxy._standby_check = _noop_record_depths
+
+        async def publish(_response):
+            publication_started.set()
+            await publication_release.wait()
+
+        proxy._publish_report_sensors = publish
+        processor = asyncio.create_task(proxy._processor())
+        requests = []
+        try:
+            first = asyncio.create_task(proxy._execute_report_request())
+            requests.append(first)
+            await asyncio.wait_for(slow_started.wait(), timeout=1)
+            refresh = asyncio.create_task(proxy._refresh_proxy_ha_sensors())
+            second = asyncio.create_task(proxy._execute_report_request())
+            write = asyncio.create_task(proxy._execute_write_request(
+                {"properties": {"gridOffMode": 1}}
+            ))
+            requests.extend((refresh, second, write))
+            await asyncio.wait_for(healthy_written.wait(), timeout=1)
+            self.assertFalse(slow_release.is_set())
+            self.assertEqual((await write)[1], 200)
+
+            for response, status in await asyncio.gather(first, second):
+                self.assertEqual(status, 200)
+                self.assertEqual(response["properties"]["outputPackPower_2"], 201)
+                health = response["proxyHealth"]
+                self.assertEqual(health["reason"], "upstream_partial")
+                self.assertEqual(health["pendingGetSlots"], [1])
+                self.assertEqual(health["deviceReportStateBySlot"], {
+                    "1": "unavailable", "2": "fresh",
+                })
+                self.assertEqual(health["unhealthyCount"], 0)
+
+            await asyncio.wait_for(publication_started.wait(), timeout=1)
+            self.assertFalse(refresh.done())
+            third, status = await proxy._execute_report_request()
+            self.assertEqual(status, 200)
+            self.assertEqual(third["properties"]["outputPackPower_2"], 202)
+            self.assertEqual(healthy.get_calls, 2)
+            self.assertEqual(slow.get_calls, 1)
+            self.assertEqual(proxy._metrics.incoming["GET"].timeouts, 0)
+            self.assertEqual(proxy._metrics.queue_get_coalesced_requests_total, 1)
+
+            slow_release.set()
+            await asyncio.wait_for(proxy._device_report_tasks[0], timeout=1)
+            fourth, status = await proxy._execute_report_request()
+            self.assertEqual(status, 200)
+            self.assertEqual(fourth["proxyHealth"]["reason"], "fresh")
+            self.assertEqual(fourth["properties"]["outputPackPower_1"], 71)
+            self.assertEqual(fourth["proxyHealth"]["pendingGetSlots"], [])
+            self.assertEqual(slow.get_calls, 1)
+            publication_release.set()
+            await asyncio.wait_for(refresh, timeout=1)
+        finally:
+            processor.cancel()
+            await processor
+            for request in requests:
+                request.cancel()
+            await asyncio.gather(*requests, return_exceptions=True)
+
+    async def test_processor_shutdown_cancels_taken_report_and_hanging_slot(self) -> None:
+        from zendure_proxy_queue import RequestQueue
+
+        started = asyncio.Event()
+        stopped = asyncio.Event()
+
+        class SlowClient:
+            async def get(self):
+                started.set()
+                try:
+                    await asyncio.Future()
+                finally:
+                    stopped.set()
+
+        proxy = ZendureProxy.__new__(ZendureProxy)
+        proxy._cfg = Config(device_ips=["ip1"])
+        proxy._state = ProxyState(device_count=1, devices=[DeviceState(ip="ip1")])
+        proxy._clients = [SlowClient()]
+        proxy._queue = RequestQueue()
+        proxy._metrics = MetricsRegistry(1)
+        proxy._proxy_log = lambda *args, **kwargs: None
+        processor = asyncio.create_task(proxy._processor())
+        response = await proxy._queue.enqueue_get()
+        await asyncio.wait_for(started.wait(), timeout=1)
+        processor.cancel()
+        await asyncio.wait_for(processor, timeout=1)
+        self.assertTrue(response.cancelled())
+        self.assertTrue(stopped.is_set())
+
+    async def test_cold_start_waits_past_partial_budget_for_first_live_sample(self) -> None:
+        class SlowHealthyClient:
+            async def get(self):
+                await asyncio.sleep(0.075)
+                return _device(1, "SN1")
+
+        cfg = Config(device_ips=["ip1"], ha_get_response_timeout=0.12)
+        state = ProxyState(device_count=1, devices=[DeviceState(ip="ip1")])
+        response = await execute_get(
+            [SlowHealthyClient()], state, cfg, lambda *args, **kwargs: None,
+        )
+        self.assertEqual(response["properties"]["sn_1"], "SN1")
+        self.assertEqual(response["proxyHealth"]["reason"], "fresh")
+
+    async def test_cache_ages_are_enforced_for_partial_whole_and_rate_limited_reports(self) -> None:
+        from zendure_proxy_get_handler import cached_get_response
+
+        clients = [
+            _MutableGetClient(_device(1, "SN1", output_pack_power=99)),
+            _MutableGetClient(_device(2, "SN2", output_pack_power=200)),
+        ]
+        cfg = Config(device_ips=["ip1", "ip2"], get_cache_max_age=10)
+        state = ProxyState(
+            device_count=2, startup_ts=90,
+            devices=[DeviceState(ip="ip1"), DeviceState(ip="ip2")],
+        )
+        logs = lambda *args, **kwargs: None
+        with patch("zendure_proxy_get_handler.now", return_value=100):
+            await execute_get(clients, state, cfg, logs)
+        clients[0].response = None
+        with patch("zendure_proxy_get_handler.now", return_value=105):
+            second = await execute_get(clients, state, cfg, logs)
+        self.assertEqual(second["proxyHealth"]["deviceReportStateBySlot"], {
+            "1": "cached", "2": "fresh",
+        })
+        cached = cached_get_response(state, cfg, reason="rate_limited", current_ts=112)
+        self.assertIsNotNone(cached)
+        self.assertEqual(cached["proxyHealth"]["deviceReportStateBySlot"], {
+            "1": "unavailable", "2": "cached",
+        })
+        self.assertEqual(cached["proxyHealth"]["lastSuccessfulGetAgeSecondsBySlot"], {
+            "1": 12, "2": 7,
+        })
+        self.assertNotIn(1, cached["packDeviceSlots"])
+        self.assertEqual(cached["properties"]["outputPackPower_1"], "unavailable")
+        self.assertEqual(cached["properties"]["outputPackPower"], 188)
+        self.assertIsNone(cached_get_response(state, cfg, reason="rate_limited", current_ts=116))
+
+    async def test_queue_dedup_preserves_surviving_order_and_skips_expired_writes(self) -> None:
+        from zendure_proxy_queue import RequestQueue
+
+        queue = RequestQueue()
+        first = await queue.enqueue_post({"properties": {"outputLimit": 100}})
+        middle = await queue.enqueue_post({"properties": {"acMode": 2, "outputLimit": 200}})
+        last = await queue.enqueue_post({"properties": {"outputLimit": 300}})
+        expired = await queue.enqueue_post({"properties": {"outputLimit": 400}})
+        expired.cancel()
+        posts = await queue.drain_posts()
+        self.assertEqual([payload["properties"]["outputLimit"] for payload, _, _ in posts], [200, 300])
+        self.assertEqual([(future, skipped) for _, future, skipped in posts], [
+            (middle, []), (last, [first]),
+        ])
 
     async def test_processor_adjusts_held_power_after_60_seconds_without_new_write(self) -> None:
         proxy = ZendureProxy.__new__(ZendureProxy)
@@ -1065,6 +1268,8 @@ class DeviceClientGetTests(unittest.IsolatedAsyncioTestCase):
             ({}, "HTTP 200 report properties must be an object"),
             (None, "HTTP 200 report must be an object, got NoneType"),
             ({"properties": []}, "HTTP 200 report properties must be an object"),
+            ({"properties": {}, "packData": None}, "HTTP 200 report packData must be an array of objects"),
+            ({"properties": {}, "packData": [0]}, "HTTP 200 report packData must be an array of objects"),
         ]
         for payload, expected in cases:
             with self.subTest(payload=payload):
@@ -1847,6 +2052,7 @@ class ProxySensorCompatibilityTests(unittest.TestCase):
                     ip="ip1",
                     sn="SN1",
                     last_response=_device(1, "SN1", output_pack_power=0),
+                    last_successful_get_ts=now(),
                 ),
                 DeviceState(ip="ip2", sn="SN2"),
             ],
@@ -2395,6 +2601,9 @@ class _FakeMetrics:
     def record_queue_batch(self, **_kwargs) -> None:
         return None
 
+    def record_incoming_get_outcome(self, _outcome: str) -> None:
+        return None
+
     def record_incoming_get_rate_limited_cache(self) -> None:
         return None
 
@@ -2716,12 +2925,13 @@ class SensorPublicationRuntimeTests(unittest.IsolatedAsyncioTestCase):
             for i in range(1, 4)], startup_ts=100)
         response = {"properties": {}, "packData": [], "proxyVersion": "test"}
         proxy._state.last_get_response = response
+        proxy._state.latest_get_ts = 3600
         proxy._cfg.degraded_power_hold_seconds = 100000
         with patch("zendure_proxy.now", return_value=100):
             await proxy._publish_report_sensors(response)
             await proxy._publish_metrics_sensors()
         proxy.writes.clear()
-        with patch("zendure_proxy.now", return_value=3640), patch("zendure_proxy_health.now", return_value=3640), patch("zendure_proxy.execute_get") as fetch:
+        with patch("zendure_proxy.now", return_value=3640), patch("zendure_proxy_health.now", return_value=3640), patch("zendure_proxy_get_handler.now", return_value=3640), patch("zendure_proxy.execute_get") as fetch:
             await proxy._publish_sensor_heartbeats()
             fetch.assert_not_called()
         entities = [item[0] for item in proxy.writes]

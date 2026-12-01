@@ -327,11 +327,10 @@ Metrics:
 Queue behavior:
 
 - `RequestQueue` in `zendure_proxy_queue.py` handles incoming Home Assistant GET/POST batching.
-- `RequestQueue.drain()` coalesces multiple queued GET requests into one upstream GET.
-- `RequestQueue.drain()` deduplicates queued POST requests by property key-set and keeps the latest POST request per key-set.
-- `ZendureProxy._processor()` logs warning lines when GET coalescing or POST deduplication happens.
-- `DeviceClient` in `zendure_proxy_device_client.py` owns one outgoing `asyncio.Queue` per physical Zendure device.
-- `DeviceClient._worker()` serializes outgoing requests so one Zendure IP receives at most one in-flight request.
+- `ZendureProxy._process_report_queue()` drains waiting GETs and shares the report from `ZendureProxy._get_report()` with callers that arrive during collection. Startup serial-number discovery and scheduled sensor refreshes also call `_get_report()`.
+- `RequestQueue.drain_posts()` keeps the latest waiting POST per property-key set and orders surviving commands by arrival time.
+- `ZendureProxy._process_report_queue()` logs GET coalescing and `ZendureProxy._process_write_queue()` logs POST deduplication.
+- `DeviceClient._worker()` sends one request at a time per worker. By default each device has separate GET and POST workers. Setting `separate_get_post_connections: false` gives the device one shared worker.
 
 `ZendureProxy.terminate()` must close runtime resources:
 

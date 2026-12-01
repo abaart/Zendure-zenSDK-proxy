@@ -108,8 +108,7 @@ async def execute_post(
         limit_overrides = _apply_aggregate_limit_props(outbound_props, state, devs, eligible)
         smart_mode_before = [dev.smart_mode for dev in devs]
 
-        responses = []
-        post_results = []
+        tasks = []
         for i, client in enumerate(clients):
             if i not in eligible_set:
                 continue
@@ -124,12 +123,15 @@ async def execute_post(
                 if devs[i].sn
                 else {"properties": dict(device_outbound_props)}
             )
-            response = await client.post(dp)
-            post_results.append((i, response))
-            responses.append(public_post_response(response))
+            tasks.append((i, device_outbound_props, client.post(dp)))
+        raw_responses = await asyncio.gather(*(task for _, _, task in tasks))
+        record_post_results(state, cfg, [
+            (i, response) for (i, _, _), response in zip(tasks, raw_responses)
+        ])
+        for i, device_outbound_props, _ in tasks:
             if "smartMode" in device_outbound_props:
                 devs[i].smart_mode = _int(device_outbound_props["smartMode"])
-        record_post_results(state, cfg, post_results)
+        responses = [public_post_response(response) for response in raw_responses]
 
         if _int(outbound_props.get("smartMode", -1), -1) == 1:
             passive = eligible_set - set(state.devices_active_idx)
@@ -549,11 +551,6 @@ async def execute_post(
         if 0 <= idx < len(devs):
             devs[idx].latest_power_cmd_zero_ts = 0.0
 
-    raw_responses = await asyncio.gather(*tasks) if tasks else []
-    post_results = list(zip(task_indices, raw_responses))
-    record_post_results(state, cfg, post_results)
-    responses = [public_post_response(response) for response in raw_responses]
-
     # ── Update aggregate state ─────────────────────────────────────────────────
     state.ac_mode = ac_mode
     state.latest_power_cmd = latest_power_cmd
@@ -566,9 +563,12 @@ async def execute_post(
     if not is_repeat:
         state.last_post_payload = payload
 
-    asyncio.ensure_future(
-        manage_standby(state, clients, ac_mode, per_device, cfg, logger)
-    )
+    raw_responses = await asyncio.gather(*tasks) if tasks else []
+    post_results = list(zip(task_indices, raw_responses))
+    record_post_results(state, cfg, post_results)
+    responses = [public_post_response(response) for response in raw_responses]
+
+    await manage_standby(state, clients, ac_mode, per_device, cfg, logger)
 
     return responses if responses else {"ack": "pong"}
 

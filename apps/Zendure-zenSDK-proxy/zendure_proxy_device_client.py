@@ -203,6 +203,9 @@ class DeviceClient:
                         raise ValueError(f"HTTP 200 report must be an object, got {type(result).__name__}")
                     if not isinstance(result.get("properties"), dict):
                         raise ValueError("HTTP 200 report properties must be an object")
+                    packs = result.get("packData", [])
+                    if not isinstance(packs, list) or not all(isinstance(pack, dict) for pack in packs):
+                        raise ValueError("HTTP 200 report packData must be an array of objects")
                     success = True
                     self._log_recovery("GET", start)
                     return result

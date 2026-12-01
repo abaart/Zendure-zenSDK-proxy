@@ -17,7 +17,7 @@ from __future__ import annotations
 import asyncio
 
 
-# Type alias for the processed POST list returned by drain()
+# One property-key group returned by drain_posts().
 # Each item: (payload, future_to_resolve, list_of_skipped_futures)
 PostGroup = tuple[dict, asyncio.Future, list[asyncio.Future]]
 
@@ -27,14 +27,15 @@ class RequestQueue:
         self._pending_gets: list[asyncio.Future] = []
         self._pending_posts: list[tuple[dict, asyncio.Future]] = []
         self._lock = asyncio.Lock()
-        self._event = asyncio.Event()
+        self._get_event = asyncio.Event()
+        self._post_event = asyncio.Event()
 
     async def enqueue_get(self) -> asyncio.Future:
         """Add a GET request; return the Future the caller should await."""
         fut: asyncio.Future = asyncio.get_event_loop().create_future()
         async with self._lock:
             self._pending_gets.append(fut)
-            self._event.set()
+            self._get_event.set()
         return fut
 
     async def enqueue_post(self, payload: dict) -> asyncio.Future:
@@ -42,40 +43,41 @@ class RequestQueue:
         fut: asyncio.Future = asyncio.get_event_loop().create_future()
         async with self._lock:
             self._pending_posts.append((payload, fut))
-            self._event.set()
+            self._post_event.set()
         return fut
 
-    async def drain(self) -> tuple[list[asyncio.Future], list[PostGroup]]:
-        """
-        Block until at least one request is pending, then atomically drain
-        both queues.
-
-        Returns:
-          gets  – futures waiting for a GET response (resolve all with one result)
-          posts – deduplicated POST groups; for each group the caller should
-                  immediately resolve the skipped futures with {"ack":"pong"}
-                  and execute only the latest payload.
-        """
-        await self._event.wait()
-        async with self._lock:
-            self._event.clear()
-            gets = list(self._pending_gets)
-            self._pending_gets.clear()
-            posts_raw = list(self._pending_posts)
-            self._pending_posts.clear()
-
-        return gets, _dedup_posts(posts_raw)
+    async def drain_gets(self) -> list[asyncio.Future]:
+        await self._get_event.wait()
+        return await self.drain_gets_nowait()
 
     async def drain_gets_nowait(self) -> list[asyncio.Future]:
-        """Drain pending GET futures without touching queued POST requests."""
         async with self._lock:
-            gets = list(self._pending_gets)
+            gets = _open_futures(self._pending_gets)
             self._pending_gets.clear()
-            if self._pending_posts:
-                self._event.set()
-            else:
-                self._event.clear()
-        return _open_futures(gets)
+            self._get_event.clear()
+        return gets
+
+    async def drain_posts(self) -> list[PostGroup]:
+        await self._post_event.wait()
+        async with self._lock:
+            posts = self._pending_posts
+            self._pending_posts = []
+            self._post_event.clear()
+        return _dedup_posts(posts)
+
+    def has_pending_posts(self) -> bool:
+        return bool(self._pending_posts)
+
+    async def cancel_pending(self) -> None:
+        async with self._lock:
+            for fut in self._pending_gets:
+                fut.cancel()
+            for _, fut in self._pending_posts:
+                fut.cancel()
+            self._pending_gets.clear()
+            self._pending_posts.clear()
+            self._get_event.clear()
+            self._post_event.clear()
 
     async def depths(self) -> tuple[int, int]:
         """Return current incoming GET and POST queue depths."""
@@ -90,8 +92,12 @@ def _dedup_posts(posts: list[tuple[dict, asyncio.Future]]) -> list[PostGroup]:
     """
     groups: dict[frozenset, list[tuple[dict, asyncio.Future]]] = {}
     for payload, fut in posts:
+        if fut.done():
+            continue
         keys = frozenset((payload.get("properties") or {}).keys())
-        groups.setdefault(keys, []).append((payload, fut))
+        group = groups.pop(keys, [])
+        group.append((payload, fut))
+        groups[keys] = group
 
     result: list[PostGroup] = []
     for group in groups.values():

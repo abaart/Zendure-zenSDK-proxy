@@ -150,6 +150,7 @@ class ProxyState:
     fixed_setpoint_support_watts: int = 0
     last_power_shortfall_limits: dict[int, int] = field(default_factory=dict)
     standby_last_sent_by_sn: dict[str, float] = field(default_factory=dict)
+    standby_write_lock: asyncio.Lock | None = None
 
     # Cached last combined GET response (returned when a device is temporarily down)
     last_get_response: Optional[dict] = None
