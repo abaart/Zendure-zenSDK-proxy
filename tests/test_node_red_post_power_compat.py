@@ -77,6 +77,59 @@ def test_limit_posts_are_divided_before_sending_to_devices() -> None:
     assert state.inverse_max_power_effective == 1500
 
 
+def _post_limits(state: ProxyState, properties: dict) -> list[dict]:
+    clients = [FakeDeviceClient() for _device in state.devices]
+    asyncio.run(
+        execute_post(
+            {"properties": properties},
+            clients,
+            state,
+            Config(device_ips=[f"ip{idx + 1}" for idx in range(state.device_count)]),
+            lambda *args, **kwargs: None,
+        )
+    )
+    return [
+        client.post_payloads[0]["properties"] if client.post_payloads else {}
+        for client in clients
+    ]
+
+
+def test_raising_aggregate_limit_undoes_an_earlier_lower_limit() -> None:
+    state = _state(3)
+
+    _post_limits(state, {"chargeMaxLimit": 1300, "inverseMaxPower": 1200})
+    assert [device.charge_max_limit for device in state.devices] == [433] * 3
+
+    assert _post_limits(state, {"chargeMaxLimit": 3000, "inverseMaxPower": 2400}) == [
+        {"chargeMaxLimit": 1000, "inverseMaxPower": 800}
+    ] * 3
+
+
+def test_aggregate_limit_uses_configured_caps_instead_of_reported_limits() -> None:
+    state = _state(4)
+    for device, cap in zip(state.devices, (800, 800, 1600, 1600)):
+        device.inverse_max_power = 400
+        device.configured_discharge_max_watts = cap
+
+    assert _post_limits(state, {"inverseMaxPower": 4800}) == [
+        {"inverseMaxPower": 800},
+        {"inverseMaxPower": 800},
+        {"inverseMaxPower": 1600},
+        {"inverseMaxPower": 1600},
+    ]
+
+
+def test_aggregate_limit_keeps_the_share_of_an_unavailable_device() -> None:
+    state = _state(3)
+    state.devices[1].excluded_since_ts = now()
+
+    assert _post_limits(state, {"inverseMaxPower": 2400}) == [
+        {"inverseMaxPower": 800},
+        {},
+        {"inverseMaxPower": 800},
+    ]
+
+
 def test_runtime_mode_toggles_update_proxy_state_without_device_posts() -> None:
     state = _state(2)
     clients = [FakeDeviceClient(), FakeDeviceClient()]

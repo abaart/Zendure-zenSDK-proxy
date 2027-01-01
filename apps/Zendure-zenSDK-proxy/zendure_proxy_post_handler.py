@@ -827,20 +827,16 @@ def _apply_aggregate_limit_props(
     devs: list,
     eligible: list[int],
 ) -> dict[int, dict]:
-    n = len(eligible)
-    if n <= 0:
+    if not eligible:
         return {}
     overrides: dict[int, dict] = {idx: {} for idx in eligible}
     if "chargeMaxLimit" in props:
         command = _int(props.pop("chargeMaxLimit"))
-        values = _split_aggregate_limit(
-            command,
-            [_limit_split_cap(devs[idx], "charge") for idx in eligible],
-        )
+        values = _split_aggregate_limit(command, _limit_split_caps(command, devs, "charge"))
         state.charge_max_limit_cmd = command
-        state.charge_max_limit_effective = sum(values)
-        for slot, idx in enumerate(eligible):
-            value = values[slot]
+        state.charge_max_limit_effective = sum(values[idx] for idx in eligible)
+        for idx in eligible:
+            value = values[idx]
             overrides[idx]["chargeMaxLimit"] = value
             devs[idx].charge_max_limit = value
         state.max_power_in = max(
@@ -849,14 +845,11 @@ def _apply_aggregate_limit_props(
         )
     if "inverseMaxPower" in props:
         command = _int(props.pop("inverseMaxPower"))
-        values = _split_aggregate_limit(
-            command,
-            [_limit_split_cap(devs[idx], "discharge") for idx in eligible],
-        )
+        values = _split_aggregate_limit(command, _limit_split_caps(command, devs, "discharge"))
         state.inverse_max_power_cmd = command
-        state.inverse_max_power_effective = sum(values)
-        for slot, idx in enumerate(eligible):
-            value = values[slot]
+        state.inverse_max_power_effective = sum(values[idx] for idx in eligible)
+        for idx in eligible:
+            value = values[idx]
             overrides[idx]["inverseMaxPower"] = value
             devs[idx].inverse_max_power = value
         state.max_power_out = max(
@@ -1609,6 +1602,55 @@ def _use_fixed_setpoint(state: ProxyState, cfg: Config, timestamp: float) -> boo
     )
 
 
+def resume_power_command(state: ProxyState, cfg: Config, logger: Callable) -> None:
+    """Adopt the power command that the devices still execute after a proxy restart.
+
+    The devices keep their limits while the proxy restarts. Home Assistant sends a
+    command only when the reported total differs from the wanted total, so it can stay
+    silent for hours. Without this command the proxy cannot move power to another
+    device when one is full, empty or unavailable.
+    """
+    if state.power_command_resume_checked:
+        return
+    if state.latest_power_message_ts > 0:
+        state.power_command_resume_checked = True
+        return
+    eligible = eligible_device_indices(state, cfg)
+    if not eligible or any(state.devices[idx].last_response is None for idx in eligible):
+        return
+    state.power_command_resume_checked = True
+
+    powers = {
+        idx: _reported_signed_power(state.devices[idx].last_response) for idx in eligible
+    }
+    active = [idx for idx, power in powers.items() if power]
+    if not active or len({powers[idx] > 0 for idx in active}) > 1:
+        return
+
+    total = sum(powers.values())
+    ac_mode = 1 if total > 0 else 2
+    limit_key = "inputLimit" if ac_mode == 1 else "outputLimit"
+    now_ts = now()
+    state.last_post_payload = {"properties": {"acMode": ac_mode, limit_key: abs(total)}}
+    state.latest_power_message_ts = now_ts
+    state.latest_power_cmd = total
+    state.ac_mode = ac_mode
+    state.devices_active_idx_previous = list(active)
+    state.devices_active_idx = list(active)
+    state.device_active_count = len(active)
+    state.single_mode_active_device = active[0]
+    for idx, power in powers.items():
+        _record_device_power_command(state.devices[idx], power, now_ts)
+    logger(f"Resumed the running power command after startup: {total} W on {len(active)} device(s)")
+
+
+def _reported_signed_power(report: dict) -> int:
+    props = report.get("properties") or {}
+    ac_mode = _int(props.get("acMode", 0))
+    limit_key = {1: "inputLimit", 2: "outputLimit"}.get(ac_mode)
+    return _signed_power_cmd(ac_mode, max(0, _int(props.get(limit_key, 0)))) if limit_key else 0
+
+
 def power_control_repeat_payload(state: ProxyState, cfg: Config, timestamp: float) -> dict | None:
     if state.last_post_payload is None or state.latest_power_cmd == 0:
         return None
@@ -1849,10 +1891,22 @@ def _split_aggregate_limit(command: int, caps: list[int]) -> list[int]:
     return result
 
 
-def _limit_split_cap(dev, direction: str) -> int:
-    if direction == "charge":
-        return max(0, _int(getattr(dev, "effective_charge_max_watts", 0)))
-    return max(0, _int(getattr(dev, "effective_discharge_max_watts", 0)))
+def _limit_split_caps(command: int, devs: list, direction: str) -> list[int]:
+    """Return the highest share of an aggregate limit that each device may receive.
+
+    A device reports the limit that the proxy wrote earlier, so a reported limit
+    says nothing about what the hardware can do. Without a configured cap a device
+    gets at most an equal share. Unavailable devices keep their share, so the
+    remaining devices never receive a higher limit because one is missing.
+    """
+    equal_share = command // max(1, len(devs))
+    configured = [
+        dev.configured_charge_max_watts
+        if direction == "charge"
+        else dev.configured_discharge_max_watts
+        for dev in devs
+    ]
+    return [equal_share if cap is None else cap for cap in configured]
 
 
 def _device_can_accept_direction_power(

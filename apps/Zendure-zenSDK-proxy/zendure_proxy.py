@@ -49,7 +49,11 @@ from zendure_proxy_logging import ProxyFileLogger, render_log_dashboard
 from zendure_proxy_metrics import MetricsRegistry, render_metrics_dashboard
 from zendure_proxy_mqtt_discovery import mqtt_sensor_config, mqtt_sensor_topics
 from zendure_proxy_publication import SensorPublications
-from zendure_proxy_post_handler import execute_post, power_control_repeat_payload
+from zendure_proxy_post_handler import (
+    execute_post,
+    power_control_repeat_payload,
+    resume_power_command,
+)
 from zendure_proxy_power import POWER_REPORT_POLL_SECONDS, PROXY_VERSION, now
 from zendure_proxy_queue import RequestQueue
 from zendure_proxy_state import DeviceState, ProxyState
@@ -1449,6 +1453,7 @@ class ZendureProxy(hass.Hass):
                     fut.set_exception(error)
 
             if response is not None and not response.get("proxyHealth", {}).get("servedFromCache"):
+                resume_power_command(self._state, self._cfg, self._proxy_log)
                 task = getattr(self, "_repeat_task", None)
                 if (task is None or task.done()) and self._state.last_post_payload is not None:
                     self._repeat_task = asyncio.create_task(self._repeat_power_after_get(bool(gets)))

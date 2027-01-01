@@ -436,6 +436,18 @@ or `inverseMaxPower` and the YAML override. A device with a lower safe limit can
 therefore receive less power than a stronger device. Power distribution uses the
 effective limit per device and the SoC headroom per device.
 
+When Home Assistant writes a total `chargeMaxLimit` or `inverseMaxPower`, each
+device without a YAML override gets at most an equal share of that total. The
+proxy does not treat an earlier, lower limit as the hardware maximum, so raising
+the total also raises the limit per device. Set `charge_max_watts` and
+`discharge_max_watts` when your devices have different maximum powers.
+
+After a restart, the proxy reads the power command that the devices still execute
+and continues to manage that command. Another device can then take over when one
+device is full, empty or unavailable. A new command from Home Assistant always
+replaces the resumed command. The proxy log contains `Resumed the running power
+command after startup` when this happens.
+
 The proxy classifies a positive charge or discharge command divisible by 10 W
 or 25 W as a fixed setpoint after 60 seconds at the same wattage and direction.
 During that wait, the normal NOM thresholds and transitions apply. A change

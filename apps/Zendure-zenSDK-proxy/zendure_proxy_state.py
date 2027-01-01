@@ -157,6 +157,7 @@ class ProxyState:
     latest_power_message_ts: float = 0.0
     latest_power_repeat_ts: float = 0.0
     last_post_payload: Optional[dict] = None   # for manual-mode repeat
+    power_command_resume_checked: bool = False
     round_setpoint_since_ts: float | None = None
     fixed_setpoint_active: bool = False
     fixed_setpoint_primary: int | None = None

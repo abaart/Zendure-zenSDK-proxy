@@ -940,6 +940,100 @@ class AppDaemonAsyncBoundaryTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(proxy._state.last_upstream_get_ts, 0)
         self.assertEqual(proxy._state.last_get_response["properties"]["sn_1"], "SN1")
 
+    async def test_restarted_proxy_resumes_the_command_the_batteries_still_execute(self) -> None:
+        from zendure_proxy_queue import RequestQueue
+
+        class Battery:
+            def __init__(self, idx, soc, input_limit):
+                self.report = _device(idx, f"SN{idx}")
+                self.report["properties"].update(
+                    acMode=1, inputLimit=input_limit, outputLimit=0,
+                    gridInputPower=input_limit, outputHomePower=0,
+                    electricLevel=soc, socLimit=0, chargeMaxLimit=1000, smartMode=1,
+                )
+                self.posts = []
+
+            async def get(self):
+                return deepcopy(self.report)
+
+            async def post(self, payload, *, reason="ha_call"):
+                self.posts.append(payload["properties"])
+                self.report["properties"].update(payload["properties"])
+                return {"ack": "pong"}
+
+        batteries = [Battery(1, 83, 237), Battery(2, 14, 0), Battery(3, 99, 293)]
+        proxy = ZendureProxy.__new__(ZendureProxy)
+        proxy._cfg = Config(device_ips=["ip1", "ip2", "ip3"], get_rate_limit_window=0)
+        proxy._state = ProxyState(
+            device_count=3, startup_ts=now(),
+            devices=[DeviceState(ip=f"ip{idx}") for idx in (1, 2, 3)],
+        )
+        proxy._clients = batteries
+        proxy._queue = RequestQueue()
+        proxy._metrics = MetricsRegistry(3)
+        proxy._proxy_log = lambda *args, **kwargs: None
+        proxy._publish_report_sensors = _noop_publish
+        processor = asyncio.create_task(proxy._processor())
+
+        async def report():
+            response = await asyncio.wait_for(await proxy._queue.enqueue_get(), timeout=1)
+            await asyncio.sleep(0)
+            if getattr(proxy, "_repeat_task", None):
+                await asyncio.wait_for(proxy._repeat_task, timeout=1)
+            return response
+
+        try:
+            first = await report()
+            self.assertEqual(first["properties"]["inputLimit"], 530)
+            self.assertEqual([battery.posts for battery in batteries], [[], [], []])
+
+            batteries[2].report["properties"].update(
+                electricLevel=100, socLimit=1, gridInputPower=0,
+            )
+            proxy._state.latest_power_message_ts -= 31
+            await report()
+
+            limits = [battery.report["properties"]["inputLimit"] for battery in batteries]
+            self.assertGreater(limits[1], 0)
+            self.assertEqual(limits[2], 0)
+            self.assertEqual(sum(limits), 530)
+        finally:
+            processor.cancel()
+            await processor
+
+    def test_restarted_proxy_only_resumes_an_unambiguous_command(self) -> None:
+        from zendure_proxy_post_handler import resume_power_command
+
+        def report(mode, watts):
+            limit = {1: "inputLimit", 2: "outputLimit"}.get(mode, "inputLimit")
+            return {"properties": {
+                "acMode": mode, "inputLimit": 0, "outputLimit": 0, limit: watts,
+            }}
+
+        cases = {
+            "discharging": ([report(2, 300), report(2, 200)], -500),
+            "idle": ([report(1, 0), report(2, 0)], 0),
+            "opposite directions": ([report(1, 300), report(2, 200)], 0),
+            "one battery has not answered yet": ([report(1, 300), None], 0),
+        }
+        for name, (reports, expected) in cases.items():
+            with self.subTest(name):
+                state = ProxyState(device_count=2, devices=[
+                    DeviceState(ip=f"ip{idx}", last_response=data)
+                    for idx, data in enumerate(reports, 1)
+                ])
+                resume_power_command(state, Config(device_ips=["ip1", "ip2"]), lambda *_a, **_k: None)
+                self.assertEqual(state.latest_power_cmd, expected)
+                self.assertEqual(state.last_post_payload is not None, expected != 0)
+
+        with self.subTest("a new command wins"):
+            state = ProxyState(
+                device_count=1, latest_power_message_ts=now(),
+                devices=[DeviceState(ip="ip1", last_response=report(1, 300))],
+            )
+            resume_power_command(state, Config(device_ips=["ip1"]), lambda *_a, **_k: None)
+            self.assertIsNone(state.last_post_payload)
+
     async def test_hanging_get_shares_upstream_and_does_not_block_healthy_writes(self) -> None:
         from zendure_proxy_queue import RequestQueue
 
