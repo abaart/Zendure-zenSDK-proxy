@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from zendure_proxy_state import ProxyState
 
-PROXY_VERSION = "v0.1.35"
+PROXY_VERSION = "v0.1.36"
 POWER_SHORTFALL_SECONDS = 60
 # Match the Node-RED compensation deadband and ignore small AC metering discrepancies.
 POWER_SHORTFALL_MIN_WATTS = 25
@@ -22,7 +22,6 @@ MIN_ADDITIONAL_DEVICE_WATTS = 5
 POWER_REPORT_POLL_SECONDS = 10
 POWER_REPORT_MAX_GAP_SECONDS = 2 * POWER_REPORT_POLL_SECONDS
 SOC_LOCKSTEP_LOW_THRESHOLD = 10.0
-SOC_LOCKSTEP_HIGH_THRESHOLD = 90.0
 
 
 def now() -> float:
@@ -193,7 +192,7 @@ def soc_boundary_lockstep_active(
     state: ProxyState,
     eligible_indices: list[int] | None = None,
 ) -> bool:
-    """Return True when SoC boundary protection should change distribution."""
+    """Return True when a device is at or below the low-SoC protection threshold."""
     indices = (
         eligible_indices
         if eligible_indices is not None
@@ -204,7 +203,7 @@ def soc_boundary_lockstep_active(
         if idx < 0 or idx >= len(state.devices):
             continue
         level = state.devices[idx].electric_level
-        if level <= min_soc_pct or level > SOC_LOCKSTEP_HIGH_THRESHOLD:
+        if level <= min_soc_pct:
             return True
     return False
 

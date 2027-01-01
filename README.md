@@ -498,11 +498,12 @@ Do not use both forms for the same slot unless you want `devices[N-1]` to
 override the numbered keys for slot `N`.
 
 `soc_boundary_min_device_power_watts: 100` gives each active Zendure at least
-100 W when one healthy Zendure is below `minSoc` or above 90 percent SoC. When
-the command is too low for every active Zendure to receive 100 W,
-`execute_post(...)` uses fewer Zendures. During charging, the highest-SoC
-Zendure can receive 0 W until lower-SoC Zendures catch up. During discharging,
-the lowest-SoC Zendure can receive 0 W.
+100 W when one healthy Zendure is at or below `minSoc`, with a minimum boundary
+of 10 percent. When the command is too low for every active Zendure to receive
+100 W, `execute_post(...)` uses fewer Zendures. During discharging, the
+lowest-SoC Zendure can receive 0 W. A high SoC does not activate this rule:
+every active Zendure has a fixed conversion loss, so the proxy does not divide a
+low power over more Zendures because a Zendure is nearly full.
 
 When a fresh GET shows that an active Zendure delivers less `packInputPower` or
 `outputPackPower` than the last command, `execute_post(...)` compensates on the
@@ -1300,9 +1301,8 @@ peak disappears. The trade-off is that the Zendure can use a small charge or
 discharge power for 30 seconds longer than Home Assistant asked. The extra
 minimum power costs a small amount of energy.
 
-SoC protection has priority over relay saver. When one or more Zendures are
-below `minSoc`, or when one or more Zendures are above the high SoC boundary,
-`execute_post(...)` does not use relay saver.
+SoC protection has priority over relay saver. When one or more Zendures are at
+or below `minSoc`, `execute_post(...)` does not use relay saver.
 
 Reserve mode has priority. `anti_pingpong_*` payloads are chosen first. Relay
 saver mode only changes devices for which reserve mode did not choose its own

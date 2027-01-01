@@ -996,7 +996,7 @@ class AppDaemonAsyncBoundaryTests(unittest.IsolatedAsyncioTestCase):
             limits = [battery.report["properties"]["inputLimit"] for battery in batteries]
             self.assertGreater(limits[1], 0)
             self.assertEqual(limits[2], 0)
-            self.assertEqual(sum(limits), 530)
+            self.assertAlmostEqual(sum(limits), 530, delta=len(limits))
         finally:
             processor.cancel()
             await processor

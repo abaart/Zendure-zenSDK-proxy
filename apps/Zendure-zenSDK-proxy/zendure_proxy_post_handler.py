@@ -35,7 +35,6 @@ from zendure_proxy_power import (
     POWER_REPORT_POLL_SECONDS,
     POWER_SHORTFALL_MIN_WATTS,
     POWER_SHORTFALL_SECONDS,
-    SOC_LOCKSTEP_HIGH_THRESHOLD,
     apply_transition,
     calc_active_count,
     distribute_power,
@@ -641,13 +640,6 @@ def _soc_boundary_command_indices(
             return [
                 idx for idx in eligible
                 if devs[idx].electric_level == lowest
-            ]
-
-        highest = max(levels)
-        if highest > SOC_LOCKSTEP_HIGH_THRESHOLD:
-            hold_idx = [
-                idx for idx in eligible
-                if devs[idx].electric_level == highest
             ]
     elif ac_mode == 2:
         lowest = min(levels)

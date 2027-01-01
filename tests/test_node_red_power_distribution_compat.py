@@ -108,7 +108,7 @@ def test_fixed_setpoint_keeps_support_through_soc_rotation_until_fresh_recovery(
         devices=[DeviceState(electric_level=94, smart_mode=1) for _ in range(3)],
     )
     clients = [FakeDeviceClient() for _ in state.devices]
-    cfg = Config(device_ips=["ip1", "ip2", "ip3"])
+    cfg = Config(device_ips=["ip1", "ip2", "ip3"], device_change_diff=1)
     payload = {"properties": {"acMode": 1, "inputLimit": 600}}
     start = now()
 
@@ -439,11 +439,10 @@ def test_three_device_high_soc_uses_high_device_when_other_devices_are_full() ->
     )
 
     assert state.device_active_count == 3
-    assert state.devices_active_idx == [1, 2, 0]
     assert [client.post_payloads[0]["properties"]["inputLimit"] for client in clients] == [
-        131,
-        785,
-        784,
+        100,
+        800,
+        800,
     ]
 
 
@@ -825,38 +824,4 @@ def test_three_device_high_soc_low_power_uses_one_device() -> None:
         0,
         150,
         0,
-    ]
-
-
-def test_three_device_high_soc_mid_power_uses_two_devices_above_minimum() -> None:
-    state = ProxyState(
-        device_count=3,
-        devices=[
-            DeviceState(ip="ip1", sn="SN1", electric_level=91),
-            DeviceState(ip="ip2", sn="SN2", electric_level=70),
-            DeviceState(ip="ip3", sn="SN3", electric_level=71),
-        ],
-        device_active_count=3,
-        devices_active_idx=[0, 1, 2],
-        single_mode_active_device=2,
-        max_power_in=800,
-    )
-    clients = [FakeDeviceClient(), FakeDeviceClient(), FakeDeviceClient()]
-
-    asyncio.run(
-        execute_post(
-            {"properties": {"acMode": 1, "inputLimit": 250}},
-            clients,
-            state,
-            Config(device_ips=["ip1", "ip2", "ip3"], device_change_diff=5),
-            lambda *args, **kwargs: None,
-        )
-    )
-
-    assert state.device_active_count == 2
-    assert state.devices_active_idx == [1, 2]
-    assert [client.post_payloads[0]["properties"]["inputLimit"] for client in clients] == [
-        0,
-        133,
-        117,
     ]

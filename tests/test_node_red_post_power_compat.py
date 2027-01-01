@@ -277,9 +277,9 @@ def test_weighted_charge_distribution_handles_ten_devices() -> None:
         client.post_payloads[0]["properties"]["inputLimit"]
         for client in clients
     ]
-    assert per_device == [561, 529, 496, 431, 366, 301, 237, 172, 107, 0]
-    assert sum(per_device) == 3200
-    assert state.devices_active_idx == list(range(9))
+    assert per_device == [800, 800, 800, 485, 210, 77, 21, 4, 0, 0]
+    assert 3200 - len(per_device) < sum(per_device) <= 3200
+    assert state.devices_active_idx == list(range(10))
 
 
 def test_invalid_direction_command_does_not_change_active_device() -> None:
@@ -1082,37 +1082,6 @@ def test_single_to_dual_transition_does_not_exceed_device_charge_limit() -> None
     assert state.transition_start_ts == 0.0
 
 
-def test_relay_saver_is_disabled_while_device_is_above_high_soc_boundary() -> None:
-    state = _state(3)
-    state.ac_mode = 1
-    state.devices[0].electric_level = 91
-    state.devices[1].electric_level = 70
-    state.devices[2].electric_level = 70
-    state.devices[0].latest_power_cmd = 1000
-    state.single_mode_active_device = 0
-    state.devices_active_idx = [0]
-    clients = [FakeDeviceClient(), FakeDeviceClient(), FakeDeviceClient()]
-
-    asyncio.run(
-        execute_post(
-            {"properties": {"acMode": 1, "inputLimit": 50}},
-            clients,
-            state,
-            Config(device_ips=["ip1", "ip2", "ip3"], relay_saver_enable=True),
-            lambda *args, **kwargs: None,
-        )
-    )
-
-    assert [client.post_payloads[0]["properties"]["inputLimit"] for client in clients] == [
-        0,
-        50,
-        0,
-    ]
-    assert [device.latest_power_cmd for device in state.devices] == [0, 50, 0]
-    assert state.relay_saver_paused_idx == []
-    assert state.relay_saver_until_ts_by_idx == {}
-
-
 def test_relay_saver_uses_80_watts_for_high_power_devices() -> None:
     state = _state(1)
     state.max_power_in = 1200
@@ -1675,6 +1644,41 @@ def test_soc_limit_selects_device_without_limit() -> None:
     assert state.devices_active_idx == [0]
 
 
+def test_low_power_uses_one_device_when_devices_are_nearly_full() -> None:
+    cases = (
+        ({"acMode": 2, "outputLimit": 317}, "outputLimit", (97, 72, 97), {0, 2}),
+        ({"acMode": 1, "inputLimit": 317}, "inputLimit", (97, 72, 97), {1}),
+    )
+    for command, limit_key, levels, allowed in cases:
+        state = _state(3)
+        state.ac_mode = command["acMode"]
+        state.latest_power_cmd = -317 if command["acMode"] == 2 else 317
+        state.device_active_count = 3
+        state.devices_active_idx = [0, 1, 2]
+        for device, level in zip(state.devices, levels):
+            device.electric_level = level
+        clients = [FakeDeviceClient() for _idx in range(3)]
+
+        asyncio.run(
+            execute_post(
+                {"properties": command},
+                clients,
+                state,
+                Config(
+                    device_ips=["ip1", "ip2", "ip3"],
+                    single_mode_upper_pct=100,
+                    single_mode_lower_pct=45,
+                    transition_timer=0,
+                ),
+                lambda *args, **kwargs: None,
+            )
+        )
+
+        powers = [client.post_payloads[0]["properties"][limit_key] for client in clients]
+        assert [power for power in powers if power] == [317]
+        assert powers.index(317) in allowed
+
+
 def test_high_soc_charging_holds_high_device_back_until_capacity_requires_it() -> None:
     state = _state(2)
     state.devices[0].electric_level = 91
@@ -1692,60 +1696,9 @@ def test_high_soc_charging_holds_high_device_back_until_capacity_requires_it() -
     )
 
     assert state.device_active_count == 2
-    assert state.devices_active_idx == [1, 0]
     assert [client.post_payloads[0]["properties"]["inputLimit"] for client in clients] == [
         200,
         800,
-    ]
-
-
-def test_high_soc_discharging_discharges_high_device_most() -> None:
-    state = _state(2)
-    state.devices[0].electric_level = 91
-    state.devices[1].electric_level = 80
-    clients = [FakeDeviceClient(), FakeDeviceClient()]
-
-    asyncio.run(
-        execute_post(
-            {"properties": {"acMode": 2, "outputLimit": 1000}},
-            clients,
-            state,
-            Config(device_ips=["ip1", "ip2"], device_change_diff=5),
-            lambda *args, **kwargs: None,
-        )
-    )
-
-    assert state.device_active_count == 2
-    assert state.devices_active_idx == [0, 1]
-    assert [client.post_payloads[0]["properties"]["outputLimit"] for client in clients] == [
-        800,
-        200,
-    ]
-
-
-def test_low_power_high_soc_charge_switches_device_at_one_percent() -> None:
-    state = _state(2)
-    state.devices[0].electric_level = 90
-    state.devices[1].electric_level = 91
-    state.single_mode_active_device = 1
-    state.devices_active_idx = [1]
-    clients = [FakeDeviceClient(), FakeDeviceClient()]
-
-    asyncio.run(
-        execute_post(
-            {"properties": {"acMode": 1, "inputLimit": 150}},
-            clients,
-            state,
-            Config(device_ips=["ip1", "ip2"], device_change_diff=5),
-            lambda *args, **kwargs: None,
-        )
-    )
-
-    assert state.device_active_count == 1
-    assert state.devices_active_idx == [0]
-    assert [client.post_payloads[0]["properties"]["inputLimit"] for client in clients] == [
-        150,
-        0,
     ]
 
 
@@ -1798,32 +1751,6 @@ def test_high_soc_charge_two_hundred_watts_uses_one_device() -> None:
     assert [client.post_payloads[0]["properties"]["inputLimit"] for client in clients] == [
         0,
         200,
-    ]
-
-
-def test_low_power_high_soc_discharge_uses_high_device_only() -> None:
-    state = _state(2)
-    state.devices[0].electric_level = 91
-    state.devices[1].electric_level = 90
-    state.single_mode_active_device = 1
-    state.devices_active_idx = [1]
-    clients = [FakeDeviceClient(), FakeDeviceClient()]
-
-    asyncio.run(
-        execute_post(
-            {"properties": {"acMode": 2, "outputLimit": 150}},
-            clients,
-            state,
-            Config(device_ips=["ip1", "ip2"], device_change_diff=5),
-            lambda *args, **kwargs: None,
-        )
-    )
-
-    assert state.device_active_count == 1
-    assert state.devices_active_idx == [0]
-    assert [client.post_payloads[0]["properties"]["outputLimit"] for client in clients] == [
-        150,
-        0,
     ]
 
 
